@@ -150,13 +150,14 @@ With `--drift`, the orders describe a holiday surge handled by a new long-haul c
 | `mean_distance_km`, `max_distance_km` | 60% longer: sellers are further away |
 | `same_state_item_share` | 0: every item ships from another state |
 
-To reproduce it, with the stack running (section 3):
+To reproduce it, with the stack running (section 3), send 500 normal orders (about 50 seconds), then 500 drifted ones:
 
 ```bash
-docker compose run --rm simulator            # 500 normal orders, about 50 seconds
-docker compose run --rm simulator --drift    # 500 drifted orders
-docker compose run --rm simulator --help     # -n, --rate, --seed, --no-labels, --api-url
+docker compose run --rm simulator
+docker compose run --rm simulator --drift
 ```
+
+`docker compose run --rm simulator --help` lists the other options: `-n`, `--rate`, `--seed`, `--no-labels` and `--api-url`.
 
 Pass `--seed 42` (any number) to send exactly the same orders again. The simulator also runs from a laptop with `python -m simulator.simulate`, against `http://localhost:8000` by default.
 
