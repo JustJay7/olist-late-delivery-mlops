@@ -130,7 +130,7 @@ Stop everything with `docker compose down`, or `docker compose down -v` to also 
 
 5,986 of the 85,371 orders (7.0%) are late. An order counts as late (`is_late = 1`) if it arrived on a later day than the customer was promised.
 
-**Censoring rule.** The data ends on 31 Aug 2018. Orders promised for late August might not have arrived yet when the data was pulled. A late one would look undelivered and get filtered out, which would make the late rate too low. So we only keep orders promised at least 30 days before the end.
+**Censoring rule.** Recorded deliveries stop after 30 Aug 2018 (the raw orders go on until October, but almost no deliveries are logged after that date). Orders promised for the last weeks of August might not have arrived yet. A late one would look undelivered and get filtered out, which would make the late rate too low. So we only keep orders promised at least 30 days before 31 Aug 2018.
 
 **Time split.** We train on older orders and hold out newer ones:
 
