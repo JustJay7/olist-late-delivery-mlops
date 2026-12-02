@@ -1,0 +1,87 @@
+"""Retrain data and the pipeline container's deployments (flows/serve.py)."""
+
+import json
+
+import pandas as pd
+import pytest
+
+from flows.serve import build_deployments
+from flows.training_flow import (
+    add_labelled_orders,
+    final_fit_rows,
+    labelled_orders_from_rows,
+    should_promote,
+)
+from olist_mlops import config
+from olist_mlops.features import validate
+from olist_mlops.ingest import SAMPLE_DIR
+from olist_mlops.schema import INPUT_COLUMNS, TARGET
+
+
+@pytest.fixture(scope="module")
+def sample():
+    return pd.read_parquet(SAMPLE_DIR / "orders_sample.parquet")
+
+
+def as_db_rows(orders: pd.DataFrame) -> pd.DataFrame:
+    """What the predictions JOIN labels query returns: features as JSON, like Postgres JSONB."""
+    features = json.loads(orders[INPUT_COLUMNS].to_json(orient="records"))
+    return pd.DataFrame(
+        {
+            "order_id": orders["order_id"].to_numpy(),
+            "created_at": pd.date_range("2026-11-30", periods=len(orders), freq="min", tz="UTC"),
+            "features": features,
+            "is_late": orders[TARGET].astype(bool).to_numpy(),
+        }
+    )
+
+
+def test_labelled_rows_become_valid_training_rows(sample):
+    rows = as_db_rows(sample.head(20))
+    rows.loc[0, "features"] = json.dumps(rows.loc[0, "features"])  # a driver may return text
+    labelled = labelled_orders_from_rows(rows)
+    assert len(labelled) == 20
+    assert labelled[TARGET].isin([0, 1]).all() and labelled["is_live"].all()
+    assert labelled["order_purchase_timestamp"].dt.tz is None
+    validate(labelled)  # same schema rules as training data and the API
+
+
+def test_no_labels_gives_an_empty_frame_with_the_right_columns():
+    empty = labelled_orders_from_rows(pd.DataFrame(columns=["order_id", "created_at"]))
+    assert empty.empty and set(INPUT_COLUMNS + [TARGET, "order_id"]) <= set(empty.columns)
+
+
+def test_live_orders_join_training_and_leave_the_holdout(sample):
+    history, holdout = sample.iloc[:400], sample.iloc[400:]
+    labelled = labelled_orders_from_rows(as_db_rows(holdout.head(30)))
+    train, test = add_labelled_orders(history, holdout, labelled)
+    assert len(train) == 430 and len(test) == 70
+    assert not set(test["order_id"]) & set(labelled["order_id"])
+    assert train["order_purchase_timestamp"].is_monotonic_increasing
+    assert train["is_live"].tail(30).all()
+
+
+def test_final_fit_drops_the_gap_but_keeps_every_live_order(sample):
+    history = pd.concat([sample] * 5, ignore_index=True)  # 2,500 historical rows
+    labelled = labelled_orders_from_rows(as_db_rows(sample.head(50)))
+    train, _ = add_labelled_orders(history, sample.iloc[:0], labelled)
+    fit = final_fit_rows(train)
+    assert len(fit) == len(history) - config.CV_GAP + 50
+    assert fit["is_live"].sum() == 50
+
+
+def test_pipeline_serves_the_retrain_deployment_with_labels():
+    retrain = build_deployments()[0]
+    assert retrain.name == "retrain"
+    assert retrain.parameters == {"use_labels": True}
+
+
+class _Version:
+    def __init__(self, candidate):
+        self.tags = {"candidate": candidate} if candidate else {}
+
+
+def test_a_retrain_of_the_champions_model_replaces_it():
+    winner = {"name": "logistic_regression"}
+    assert should_promote(winner, None, train=None)
+    assert should_promote(winner, _Version("logistic_regression"), train=None)
