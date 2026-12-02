@@ -73,7 +73,7 @@ def test_final_fit_drops_the_gap_but_keeps_every_live_order(sample):
 def test_pipeline_serves_the_retrain_deployment_with_labels():
     retrain = build_deployments()[0]
     assert retrain.name == "retrain"
-    assert retrain.parameters == {"use_labels": True}
+    assert retrain.parameters == {"use_labels": True, "hyperopt_trials": 0}
 
 
 class _Version:
