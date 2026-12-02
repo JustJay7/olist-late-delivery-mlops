@@ -1,0 +1,12 @@
+# Pins copied from requirements-dev.txt (change them there first).
+# The pipeline runs the training flow and, once merged, the monitoring flow.
+pandas==2.3.3
+numpy==2.4.6
+scikit-learn==1.9.1
+pyarrow==26.0.1
+mlflow==3.18.0
+prefect==3.9.4
+evidently==0.7.23
+psycopg2-binary==2.9.13
+hyperopt==0.3.0
+requests==2.34.2
