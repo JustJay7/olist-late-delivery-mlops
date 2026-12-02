@@ -10,17 +10,20 @@ Run locally:  python flows/training_flow.py
 import json
 import os
 
+import matplotlib
 import mlflow
 import numpy as np
 import pandas as pd
 import skops.io as sio
 from mlflow import MlflowClient
+from hyperopt import STATUS_OK, Trials, fmin, hp, tpe
 from mlflow.models import infer_signature
 from prefect import flow, get_run_logger, task
 from prefect.runtime import flow_run
 from sklearn.base import clone
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.inspection import permutation_importance
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import average_precision_score
 from sklearn.model_selection import cross_validate
@@ -34,12 +37,33 @@ from olist_mlops.features import make_preprocess
 from olist_mlops.ingest import build_orders
 from olist_mlops.schema import COLUMN_SPECS, INPUT_COLUMNS
 
+matplotlib.use("Agg")  # plots are saved to MLflow, never shown
+import matplotlib.pyplot as plt  # noqa: E402
+
 EXPERIMENT = "olist-late-delivery"
 MODEL_NAME = "olist-late-delivery"
 ALIAS = "champion"
 BASELINE = "b1_baseline"
 REFERENCE = "logistic_regression"
 RS = config.RANDOM_STATE
+
+# Brazil's 5 official regions, used to check that flagging works as well in every part of the
+# country (Fairness deck: metrics per group).
+REGIONS = {
+    "North": ["AC", "AM", "AP", "PA", "RO", "RR", "TO"],
+    "Northeast": ["AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"],
+    "Center-West": ["DF", "GO", "MS", "MT"],
+    "Southeast": ["ES", "MG", "RJ", "SP"],
+    "South": ["PR", "RS", "SC"],
+}
+STATE_TO_REGION = {state: region for region, states in REGIONS.items() for state in states}
+
+# Hyperopt search space around the 674 logistic regression (AutoML deck): the strength of the
+# L1 penalty and the cut-off below which a category is grouped as rare.
+SWEEP_SPACE = {
+    "C": hp.loguniform("C", np.log(1e-3), np.log(10)),
+    "min_frequency": hp.choice("min_frequency", [5, 10, 20, 50, 100, 200]),
+}
 
 # The latest prediction for each live order that already has its true outcome. The API logs
 # predictions (with the 19 inputs as JSON) and the simulator writes labels (db/init.sql).
@@ -153,6 +177,66 @@ def cv_scores(model: Pipeline, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     folds["lift"] = folds["pr_auc"] / val_rate
     folds.index = pd.RangeIndex(1, len(folds) + 1, name="fold")
     return folds
+
+
+def make_logistic_regression(C: float, min_frequency: int) -> Pipeline:
+    """The 674 logistic regression with a given penalty strength and rare-category cut-off."""
+    return Pipeline(
+        [
+            ("pre", make_preprocess(min_frequency=int(min_frequency))),
+            (
+                "clf",
+                LogisticRegression(
+                    C=C, l1_ratio=1, solver="liblinear", max_iter=5000, random_state=RS
+                ),
+            ),
+        ]
+    )
+
+
+def recall_by_region(
+    states: pd.Series, y_true: pd.Series, scores: np.ndarray, threshold: float
+) -> pd.DataFrame:
+    """Share of each region's late orders that the champion flags at the deployed cut-off."""
+    frame = pd.DataFrame(
+        {
+            "region": states.map(STATE_TO_REGION).to_numpy(),
+            "late": np.asarray(y_true).astype(bool),
+            "flagged": np.asarray(scores) >= threshold,
+        }
+    )
+    rows = []
+    for region, part in frame.groupby("region", sort=False):
+        late = part["late"]
+        rows.append(
+            {
+                "region": region,
+                "orders": len(part),
+                "late_orders": int(late.sum()),
+                "flag_rate": float(part["flagged"].mean()),
+                "recall_top10": float(part.loc[late, "flagged"].mean()) if late.any() else np.nan,
+            }
+        )
+    order = list(REGIONS)
+    return pd.DataFrame(rows).set_index("region").reindex(order).dropna(how="all").reset_index()
+
+
+def importance_figure(importance) -> plt.Figure:
+    """Horizontal bar chart of the drop in PR-AUC when each input is shuffled."""
+    table = pd.DataFrame(
+        {
+            "feature": INPUT_COLUMNS,
+            "mean": importance.importances_mean,
+            "std": importance.importances_std,
+        }
+    ).sort_values("mean")
+    fig, ax = plt.subplots(figsize=(8, 7))
+    ax.barh(table["feature"], table["mean"], xerr=table["std"], color="#4C72B0")
+    ax.axvline(0, color="grey", linewidth=0.8)
+    ax.set_xlabel("Drop in PR-AUC when the input is shuffled (Apr to Jul 2018 holdout)")
+    ax.set_title("Permutation importance of the champion")
+    fig.tight_layout()
+    return fig
 
 
 def labelled_orders_from_rows(rows: pd.DataFrame) -> pd.DataFrame:
@@ -311,6 +395,42 @@ def evaluate_candidate(name: str, model: Pipeline, train: pd.DataFrame, flow_run
 
 
 @task
+def hyperopt_sweep(train: pd.DataFrame, trials: int, flow_run: str) -> dict:
+    """Search C and the rare-category cut-off with Hyperopt, one nested MLflow run per trial."""
+    X, y = train[INPUT_COLUMNS], train[config.TARGET]
+    with mlflow.start_run(run_name="hyperopt_logistic_regression") as parent:
+        mlflow.set_tags({"candidate": "hyperopt_sweep", "prefect_flow_run": flow_run})
+        mlflow.log_params({"max_evals": trials, "algo": "tpe", "n_train_orders": len(X)})
+
+        def objective(params: dict) -> dict:
+            folds = cv_scores(make_logistic_regression(**params), X, y)
+            with mlflow.start_run(run_name="trial", nested=True):
+                mlflow.log_params(params)
+                for metric in ["pr_auc", "lift", "recall_top10"]:
+                    mlflow.log_metric(f"cv_{metric}", folds[metric].mean())
+            return {"loss": -folds["pr_auc"].mean(), "status": STATUS_OK}
+
+        history = Trials()
+        best = fmin(
+            objective,
+            SWEEP_SPACE,
+            algo=tpe.suggest,
+            max_evals=trials,
+            trials=history,
+            rstate=np.random.default_rng(RS),
+            show_progressbar=False,
+        )
+        best_params = {
+            "C": float(best["C"]),
+            "min_frequency": [5, 10, 20, 50, 100, 200][best["min_frequency"]],
+        }
+        mlflow.log_params({f"best_{k}": v for k, v in best_params.items()})
+        mlflow.log_metric("best_cv_pr_auc", -min(history.losses()))
+    get_run_logger().info("Hyperopt best %s, CV PR-AUC %.4f", best_params, -min(history.losses()))
+    return {"run_id": parent.info.run_id, **best_params}
+
+
+@task
 def select_champion(results: list[dict]) -> dict:
     """Apply decision 5: beat B1, and replace logistic regression only by passing the rule."""
     logger = get_run_logger()
@@ -352,6 +472,35 @@ def fit_and_register(
         mlflow.log_metric("holdout_pr_auc", average_precision_score(y_test, s_test))
         mlflow.log_metric("holdout_lift", average_precision_score(y_test, s_test) / y_test.mean())
         mlflow.log_metric("holdout_recall_top10", recall_at_budget(y_test, s_test))
+
+        # Fairness: does flagging catch late orders equally well in every region?
+        fairness = recall_by_region(test["customer_state"], y_test, s_test, flag_threshold)
+        mlflow.log_table(fairness, artifact_file="fairness_by_region.json")
+        for row in fairness.itertuples():
+            slug = row.region.lower().replace("-", "_")
+            mlflow.log_metric(f"holdout_recall_top10_{slug}", row.recall_top10)
+
+        # Explainability: how much PR-AUC is lost when each input is shuffled.
+        importance = permutation_importance(
+            model,
+            test[INPUT_COLUMNS],
+            y_test,
+            scoring="average_precision",
+            n_repeats=5,
+            random_state=RS,
+        )
+        mlflow.log_figure(importance_figure(importance), "permutation_importance.png")
+        plt.close("all")
+        mlflow.log_table(
+            pd.DataFrame(
+                {
+                    "feature": INPUT_COLUMNS,
+                    "importance_mean": importance.importances_mean,
+                    "importance_std": importance.importances_std,
+                }
+            ),
+            artifact_file="permutation_importance.json",
+        )
         example = fit[INPUT_COLUMNS].head(5)
         info = mlflow.sklearn.log_model(
             model,
@@ -383,11 +532,13 @@ def fit_and_register(
 
 # ---------------------------------------------------------------- flow
 @flow(name="training-flow")
-def training_flow(use_labels: bool = False) -> str:
+def training_flow(use_labels: bool = False, hyperopt_trials: int = 30) -> str:
     """Train the four candidates, log them to MLflow and register the champion.
 
     use_labels: also train on the live orders that already have a true label. The retrain
     deployment sets it, so a drift-triggered retrain learns from the new traffic.
+    hyperopt_trials: size of the Hyperopt sweep over the logistic regression (0 skips it, which
+    keeps a drift-triggered retrain fast).
     """
     mlflow.set_experiment(EXPERIMENT)
     orders = validate(ingest())
@@ -399,6 +550,8 @@ def training_flow(use_labels: bool = False) -> str:
         evaluate_candidate(name, model, train, flow_run.get_id() or "local")
         for name, model in candidates.items()
     ]
+    if hyperopt_trials > 0:
+        hyperopt_sweep(train, hyperopt_trials, flow_run.get_id() or "local")
     winner = select_champion(results)
     return fit_and_register(winner, candidates, train, test)
 

@@ -51,7 +51,11 @@ def champion_exists() -> bool:
 
 def build_deployments() -> list:
     """The retrain deployment always; the monitor deployment once Jingyu's flow is in the image."""
-    deployments = [training_flow.to_deployment(name="retrain", parameters={"use_labels": True})]
+    # A retrain skips the Hyperopt sweep so the new champion is live within minutes.
+    retrain = training_flow.to_deployment(
+        name="retrain", parameters={"use_labels": True, "hyperopt_trials": 0}
+    )
+    deployments = [retrain]
     if importlib.util.find_spec("flows.monitoring_flow") is None:
         print("flows/monitoring_flow.py not found: serving retrain only.", flush=True)
     else:
