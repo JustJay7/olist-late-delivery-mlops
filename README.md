@@ -114,7 +114,7 @@ Stop everything with `docker compose down`, or `docker compose down -v` to also 
 
 Logistic regression is the champion. Both tree models beat it on only 1 of the 5 folds, so the rule keeps the simpler and more stable model. The numbers match INSY 674 exactly, which confirms that moving the notebooks into a pipeline changed nothing.
 
-To run it: start MLflow and Prefect (section 3), then `python flows/training_flow.py`.
+To run it on a laptop: start MLflow and Prefect (section 3), then `python -m flows.training_flow`.
 
 ![MLflow: the 4 candidate runs sorted by CV PR-AUC](docs/images/mlflow_runs.png)
 
@@ -122,7 +122,42 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 
 ![Prefect: the training flow run and its 9 tasks](docs/images/prefect_flow.png)
 
-> Next in this section: the 30-trial Hyperopt sweep, recall in the top 10% for each Brazilian region (fairness) and the permutation importance plot.
+### Pipeline container and retraining
+
+In the full stack the `pipeline` container runs `flows/serve.py`. It waits for MLflow and Prefect, trains once if no `olist-late-delivery@champion` exists, then serves two Prefect deployments: `training-flow/retrain` (started by the monitoring flow when drift crosses the threshold) and `monitoring-flow/monitor` (every 2 minutes). A retrain reads every live order that already has its true outcome (the latest prediction joined with `labels` in Postgres), adds those orders to the training data and removes them from the holdout, so no order is both trained on and scored. Each registered version is tagged with its candidate: a retrain of the champion's own model on newer data takes the alias, and the API picks it up within 60 seconds. A different model type still has to pass the 674 rule against the champion.
+
+### Hyperopt sweep (AutoML)
+
+A 30-trial Hyperopt sweep (TPE) searches the logistic regression's penalty strength `C` (0.001 to 10, log scale) and the rare-category cut-off (5 to 200 orders), with the same 5-fold time-series CV. Each trial is a nested MLflow run under `hyperopt_logistic_regression`.
+
+| Setting | CV PR-AUC | Lift | Recall in top 10% |
+|---|---|---|---|
+| Best trial (C = 0.045, cut-off 100) | 0.169 | 1.91 | 21.7% |
+| 674 setting, the champion (C = 0.157, cut-off 20) | 0.168 | **1.98** | **23.7%** |
+
+The best trial gains 0.001 in PR-AUC, far inside the fold-to-fold spread (standard deviation 0.12), and it loses on lift and on recall in the top 10%, the metric ops actually work with. So the champion keeps the 674 setting: the sweep confirms last course's tuning instead of replacing it. Drift-triggered retrains skip the sweep so a new champion is live within minutes.
+
+![MLflow: the Hyperopt parent run with its 30 nested trials](docs/images/mlflow_hyperopt.png)
+
+### Fairness: late orders caught in each region
+
+The champion flags an order when its score is above `flag_threshold`, the score of the riskiest 10% of training orders. On the Apr to Jul 2018 holdout (21,333 orders), the share of each region's late orders that get flagged is:
+
+| Region | Orders | Late orders | Share of orders flagged | Late orders caught |
+|---|---|---|---|---|
+| North | 271 | 32 | 13.3% | 28.1% |
+| Northeast | 1,767 | 233 | 43.1% | 64.4% |
+| Center-West | 1,196 | 46 | 13.0% | 41.3% |
+| Southeast | 15,258 | 490 | 7.6% | 29.2% |
+| South | 2,841 | 75 | 7.2% | 13.3% |
+
+Recall is uneven. The Northeast gets the most attention because its orders really are late more often (13.2% against 3.2% in the Southeast), but a late order in the South is caught only 13% of the time. With one fixed top-10% budget, most checks go to the Northeast. A budget per region would even this out at some cost in overall PR-AUC. We report the gap so the ops team can choose, and the per-region numbers are logged with every champion (`fairness_by_region.json` and the `holdout_recall_top10_<region>` metrics in MLflow).
+
+### Permutation importance (explainability)
+
+Shuffling one input at a time on the holdout and measuring the drop in PR-AUC shows what the champion relies on: the promised delivery window (0.063), the seller-to-customer distance (0.046), the customer's state (0.029), the freight paid (0.024) and whether the seller is in the customer's state (0.019). Product details (category, volume, weight) and the time of purchase add almost nothing. The model has learned that long trips across states with a tight promise arrive late, which matches how the ops team thinks about delays. The plot is logged with every champion as `permutation_importance.png`.
+
+![Permutation importance of the champion on the Apr to Jul 2018 holdout](docs/images/permutation_importance.png)
 
 ## 7. Model API
 
