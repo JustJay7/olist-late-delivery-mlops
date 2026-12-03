@@ -189,8 +189,58 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 > TODO (Peace): what the form asks for, a screenshot of a prediction and of a validation error.
 
 ## 9. Monitoring and drift
+### Training-serving skew and live data drift
 
-> TODO (Jingyu): training-serving skew vs drift, Evidently's tests at our window size, the measured drift shares and the threshold.
+We distinguish between training-serving skew and ongoing data drift:
+
+Training-serving skew compares the historical training dataset with the serving baseline. It is a one-off diagnostic and does not trigger retraining.
+Live data drift compares the latest 500 predictions with the fixed serving baseline of 5,000 orders to identify changes in the production input distribution.
+
+The monitoring flow uses Evidently 0.7.23 to evaluate all 19 model inputs defined in the shared schema. Numerical features are evaluated using the Kolmogorov–Smirnov test, while categorical features are evaluated using the Chi-squared test, both at a significance level of 0.05.
+
+The drift share is calculated as the number of features with detected drift divided by 19.
+
+### Monitoring results
+
+| Scenario | Reference size | Current size | Drifted features | Drift share |
+|---|---:|---:|---:|---:|
+| Normal sample | 5,000 | 500 | 0/19 | 0.00% |
+| Synthetic drift injection | 5,000 | 500 | 7/19 | 36.84% |
+| Training-serving skew | 64,038 | 5,000 | 15/19 | 78.95% |
+
+The normal and synthetic drift results were obtained through controlled local tests using a fixed random seed. End-to-end simulator results are subject to integration testing.
+
+The relatively high training-serving skew reflects differences between historical periods and the sensitivity of statistical tests to large sample sizes. Statistical significance does not necessarily imply material performance deterioration.
+
+The full [Training-Serving Skew Report](docs/training_serving_skew.html) can be reproduced by running:
+
+```bash
+python -m scripts.training_serving_skew
+```
+
+### Model performance monitoring
+
+Recent predictions are joined with their available ground-truth labels using `order_id`. When at least 200 labelled predictions are available, the monitoring flow calculates: PR-AUC (Average Precision).And Recall at the top 10% risk budget, using the shared evaluation function.
+
+Performance metrics are stored in `performance_metrics`, while feature drift results are stored in `drift_metrics`. Both tables provide data to the Grafana dashboard.
+
+### Automated retraining
+
+The pipeline is configured to execute `monitoring_flow` every two minutes through Prefect. When the detected drift share reaches or exceeds `DRIFT_THRESHOLD` (default 0.25), the monitoring flow requests the `training-flow/retrain` deployment.
+
+A 15-minute cooldown prevents frequent retraining requests. The training pipeline also limits concurrent retraining runs and applies its model promotion criteria before replacing the champion model.
+
+The retraining interface and cooldown logic have been tested locally using mocked deployment calls.
+
+### Validation
+
+Nine monitoring unit tests cover reference data loading, feature conversion, empty predictions, normal and injected drift, performance metrics, insufficient labels, retraining calls, and cooldown decisions.
+
+```bash
+python -m pytest tests/unit/test_monitoring.py -v
+```
+
+All nine tests passed locally.
 >
 > TODO (Hasan): the drift scenario and how to reproduce it.
 >
