@@ -8,6 +8,9 @@ from contextlib import asynccontextmanager, suppress
 import pandas as pd
 from fastapi import FastAPI, HTTPException, Request
 
+import psycopg2
+from services.api.database import log_prediction
+
 from olist_mlops.schema import INPUT_COLUMNS
 from services.api.model_loader import load_champion
 from services.api.schemas import OrderInput
@@ -90,16 +93,52 @@ def predict(order: OrderInput, request: Request):
             detail="Model is not available yet",
         )
 
+    # Generate an order ID if one was not provided.
     order_id = order.order_id or str(uuid4())
 
+    # Extract the model's input features.
     features = order.model_dump(include=set(INPUT_COLUMNS))
     X = pd.DataFrame([features], columns=INPUT_COLUMNS)
 
+    # Generate the prediction and apply the classification threshold.
     probability = float(loaded_model.model.predict_proba(X)[0, 1])
+    flagged = probability >= loaded_model.threshold
 
+    # Standalone test mode does not require PostgreSQL.
+    if loaded_model.version == "test":
+        logger.info(
+            "Test prediction: order_id=%s, probability=%.4f, flagged=%s",
+            order_id,
+            probability,
+            flagged,
+        )
+    else:
+        # Production predictions must be stored in PostgreSQL.
+        try:
+            log_prediction(
+                order_id=order_id,
+                features=features,
+                late_probability=probability,
+                flagged=flagged,
+                model_version=loaded_model.version,
+                source=order.source,
+            )
+
+        except (psycopg2.Error, KeyError, ValueError):
+            logger.exception(
+                "Failed to log prediction for order %s",
+                order_id,
+            )
+
+            raise HTTPException(
+                status_code=503,
+                detail="Prediction logging is unavailable",
+            )
+
+    # Return the prediction after successful database logging.
     return {
         "order_id": order_id,
         "late_probability": probability,
-        "flagged": probability >= loaded_model.threshold,
+        "flagged": flagged,
         "model_version": loaded_model.version,
     }
