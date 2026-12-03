@@ -15,12 +15,15 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(reason="set INTEGRATION_API_URL to run against a live API")
     for item in items:
-        if "tests/integration" in str(item.fspath):
+        # Path parts work with / and \ alike, so this also skips on Windows.
+        if "integration" in item.path.parts:
             item.add_marker(skip)
 
 
 @pytest.fixture(scope="session")
 def api_url():
+    if not API_URL:
+        pytest.skip("set INTEGRATION_API_URL to run against a live API")
     # The container needs a few seconds to load the model, so wait for /health
     # instead of failing on the first connection refused (capped at 60 s).
     deadline = time.time() + 60
