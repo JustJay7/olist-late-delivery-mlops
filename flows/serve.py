@@ -18,8 +18,9 @@ import urllib.request
 import mlflow
 from mlflow import MlflowClient
 from prefect import serve
+from prefect.client.schemas.objects import ConcurrencyLimitConfig, ConcurrencyLimitStrategy
 
-from flows.training_flow import ALIAS, MODEL_NAME, training_flow
+from flows.training_flow import ALIAS, MODEL_NAME, champion_version, training_flow
 
 MONITOR_EVERY_SECONDS = 120
 
@@ -41,19 +42,25 @@ def wait_for(url: str, name: str, timeout_s: int = 300) -> None:
 
 
 def champion_exists() -> bool:
-    """True when the registry already has a version with the alias champion."""
-    try:
-        MlflowClient().get_model_version_by_alias(MODEL_NAME, ALIAS)
-    except mlflow.exceptions.MlflowException:
-        return False
-    return True
+    """True when the registry already has a version with the alias champion.
+
+    Any MLflow error other than "not found" is raised, so the container restarts and checks
+    again, instead of reading a temporary outage as an empty registry and training again.
+    """
+    return champion_version(MlflowClient()) is not None
 
 
 def build_deployments() -> list:
     """The retrain deployment always; the monitor deployment once Jingyu's flow is in the image."""
-    # A retrain skips the Hyperopt sweep so the new champion is live within minutes.
+    # One retrain at a time: while one is training, a second drift alert is cancelled instead
+    # of starting a parallel retrain that would race the first one for the alias. A retrain also
+    # skips the Hyperopt sweep, so the new champion is live within minutes.
     retrain = training_flow.to_deployment(
-        name="retrain", parameters={"use_labels": True, "hyperopt_trials": 0}
+        name="retrain",
+        parameters={"use_labels": True, "hyperopt_trials": 0},
+        concurrency_limit=ConcurrencyLimitConfig(
+            limit=1, collision_strategy=ConcurrencyLimitStrategy.CANCEL_NEW
+        ),
     )
     deployments = [retrain]
     if importlib.util.find_spec("flows.monitoring_flow") is None:

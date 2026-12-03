@@ -90,7 +90,63 @@ Stop everything with `docker compose down`, or `docker compose down -v` to also 
 
 ## 5. Data
 
-> TODO (Mia): source, population funnel (99,441 to 85,371 orders), censoring rule, time split, serving baseline vs replayed orders.
+**Source.** We use the public [Olist Brazilian E-Commerce dataset](https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce). It has about 100,000 orders from Olist's marketplace in Brazil (2016–2018) in 9 tables. The raw tables are committed gzipped in `data/raw/`. Everything else is built from them by code. A fresh clone always gets the same data, and nothing depends on a CSV made by hand.
+
+**Code.** The data layer is in `src/olist_mlops/`. The training flow, the API, the frontend and the simulator all import it, so they follow the same data rules.
+
+| File | What it does |
+|---|---|
+| `config.py` | Paths, key dates, the 10% flag budget and the random seed |
+| `data.py` | Reads the raw orders, defines "late", filters the population and splits by date |
+| `integration.py` | Joins the order features to the population and blocks columns that leak the outcome |
+| `evaluation.py` | The metrics and the time-series CV |
+| `ingest.py` | Builds the 85,371 orders in memory and writes the reference files |
+| `schema.py` | The 19 model inputs and their allowed values |
+| `features.py` | Preprocessing, input checks and the form-to-inputs function |
+
+**How the data is built (`ingest.py`).** In 674 the merge script was a notebook step that saved a CSV. Now the training flow calls it as code on every run:
+
+1. **Join:** `build_order_table()` joins the order, customer, item, product, seller and category tables into one row per order.
+2. **Location:** `zip_centroids()` finds the median location of each zip prefix. `haversine_km()` uses it to get the seller-to-customer distance.
+3. **Features:** the 674 approval-time features are computed for each order. These include basket totals, weight, distance and the main product category.
+4. **Population:** `build_orders()` applies the population rules below and returns the 85,371 orders in time order.
+
+**How the data is checked and prepared (`features.py`).**
+
+- **`validate()`** checks every input against `schema.py`. If a value is missing, out of range or not a valid state, it stops with an error that names the column. The training flow checks its data against the same schema before training. The API builds its input checks from the same schema, so training data and live requests follow one set of rules.
+- **`make_preprocess()`** is the 674 preprocessing, unchanged. The same steps run in training and in the served model.
+- **`single_item_order()`** turns the frontend's one-item form into the 19 inputs. It works out the distance from the zip lookup and sets the item count to 1. The form has no approval time, so it uses the training median of 0.3 hours. The weekday and hour use Brazil time because the training data is in Brazil time and the containers run on UTC. It rejects a price of 0 and runs `validate()` before returning.
+
+**Population funnel.** These filters in `data.build_population()` are kept from 674:
+
+| Step | Orders left |
+|---|---|
+| Raw orders | 99,441 |
+| Status is delivered | 96,478 |
+| Has approval and delivery dates | 96,456 |
+| Delivered after it was bought | 96,456 |
+| Bought in 2017 or later (2016 has very few orders) | 96,189 |
+| Promised by 1 Aug 2018 (censoring rule) | **85,371** |
+
+5,986 of the 85,371 orders (7.0%) are late. An order counts as late (`is_late = 1`) if it arrived on a later day than the customer was promised.
+
+**Censoring rule.** Recorded deliveries stop after 30 Aug 2018 (the raw orders go on until October, but almost no deliveries are logged after that date). Orders promised for the last weeks of August might not have arrived yet. A late one would look undelivered and get filtered out, which would make the late rate too low. So we only keep orders promised at least 30 days before 31 Aug 2018.
+
+**Time split.** We train on older orders and hold out newer ones:
+
+| Set | Bought | Orders | Late |
+|---|---|---|---|
+| Training | 5 Jan 2017 – 31 Mar 2018 | 64,038 | 8.0% |
+| Held out | 1 Apr – 27 Jul 2018 | 21,333 | 4.1% |
+
+**Serving baseline vs replayed orders.** The 21,333 held-out orders are never used for training. `ingest.split_serving()` splits them once (seed 42):
+
+- **5,000 orders** go to `data/reference/serving_baseline.parquet`. Evidently compares live traffic against them to detect drift.
+- **16,333 orders** are sent to the API by the traffic simulator as live requests.
+
+Both groups come from the same months. Normal traffic shouldn't show drift, so only the simulator's drift mode should trigger it.
+
+**Other committed files.** `data/reference/zip_lookup.parquet` holds the location of each of the 19,015 zip prefixes. `single_item_order()` uses it for distance. `data/sample/orders_sample.parquet` holds 500 training orders so the CI tests can run without the full dataset. You can rebuild all three parquet files with `python -m olist_mlops.ingest`. Tests check that the committed baseline still matches the split.
 
 ## 6. Training and experiment tracking
 
@@ -180,8 +236,15 @@ Shuffling one input at a time on the holdout and measuring the drop in PR-AUC sh
 > TODO (Jay): the CI and CD workflows, branch rules, and where the images are published.
 
 ## 11. Tests
-
 > TODO (everyone): one line per test file: what it checks and why it matters.
+
+- `test_data.py`: the late definition and population rules, and that the raw data gives exactly 85,371 orders and the 64,038 / 21,333 split.
+- `test_ingest.py`: `build_orders()` rebuilds the 674 dataset (85,371 orders, 5,986 late) in time order, and the distance formula is right.
+- `test_integration.py`: the feature join keeps every order and its label, and fails if orders are missing.
+- `test_evaluation.py`: recall in the top 10% counts only the flagged orders, and the scorers work in cross-validation.
+- `test_features.py`: the schema has the 19 inputs, every input gets a preprocessing step, nothing is left empty after preprocessing, unseen categories don't crash, `purchase_month` is dropped and states are limited to Brazil.
+- `test_reference_data.py`: the 5,000 / 16,333 split has no overlap, the committed baseline matches it, the CI sample has 500 orders with both classes, and each zip prefix appears once.
+- `test_validation.py`: all 85,371 orders pass `validate()`; a missing column, out-of-range value, unknown state, empty price or price of 0 is rejected with the column named; the form builds the expected inputs in Brazil time.
 
 ## 12. How we worked
 
