@@ -14,7 +14,19 @@ INSY 684, McGill MMA, Fall 2026. This project takes our INSY 674 model, which fl
 
 ## 1. Problem
 
-> TODO (Hasan): the problem from our 674 framing: who uses the model, what it predicts, why accuracy is the wrong metric, and what the ops team does with the top 10%.
+## 1. Problem
+
+Olist is a Brazilian marketplace that connects small sellers to customers, and about 7% of its delivered orders (5,987 of 85,371) arrive after the date the customer was promised. A late order costs more than the delay: it drives low review scores, support tickets and lost repeat customers, and by the time it is visibly late it is too late to fix.
+
+**Who uses the model.** Olist's operations team. The model scores every order at the moment its payment is approved and returns the probability that it will be delivered after the promised date. It only uses what is known at approval (price, freight, product size, seller and customer locations, the promised delivery time); anything known later, such as the carrier pickup date or the review, is banned as a feature so the model can't cheat.
+
+**Why accuracy is the wrong metric.** Late orders are rare, so a model that predicts "on time" for every order is 93% accurate and catches no late order at all. What matters is how well the model ranks orders by risk, so we judge it on:
+
+- **PR-AUC**, which measures ranking quality on the rare late class (0.168 for our champion, against 0.150 for a baseline using only the promised days and the customer's state)
+- **Lift in the top 10%**: the late rate among flagged orders divided by the overall late rate (1.98, so a flagged order is about twice as likely to be late as an average one)
+- **Recall in the top 10%**: the share of all late orders that land in the flagged group (23.7%)
+
+**What the ops team does with the top 10%.** The team has the capacity to review about 10% of orders each day, so the API flags an order when its score is above the threshold that marks the riskiest 10% of training orders. For each flagged order the team can step in before anything goes wrong: nudge the seller to ship sooner, pick a faster carrier, or warn the customer and reset expectations. Reviewing the riskiest 10% instead of a random 10% finds about twice as many late orders for the same effort.
 
 ## 2. Architecture
 
