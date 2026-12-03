@@ -15,6 +15,8 @@ import numpy as np
 import pandas as pd
 import skops.io as sio
 from mlflow import MlflowClient
+from mlflow.entities.model_registry import ModelVersion
+from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 from prefect import flow, get_run_logger, task
 from prefect.runtime import flow_run
@@ -204,7 +206,25 @@ def final_fit_rows(train: pd.DataFrame) -> pd.DataFrame:
     return pd.concat([history.iloc[: len(history) - config.CV_GAP], train[live]])
 
 
-def should_promote(winner: dict, current, train: pd.DataFrame) -> bool:
+def champion_version(client: MlflowClient) -> ModelVersion | None:
+    """The version that has the alias champion, or None when there is none yet.
+
+    Only "the model or the alias does not exist" means no champion. Any other MLflow error
+    (the server restarting, a timeout) is raised, so it can never look like an empty registry
+    and hand the alias to a model that was not checked.
+    """
+    try:
+        registered = client.get_registered_model(MODEL_NAME)
+    except MlflowException as err:
+        if err.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return None
+        raise
+    if ALIAS not in registered.aliases:
+        return None
+    return client.get_model_version(MODEL_NAME, str(registered.aliases[ALIAS]))
+
+
+def should_promote(winner: dict, current: ModelVersion | None, train: pd.DataFrame) -> bool:
     """Decide whether the new version takes the champion alias.
 
     - No champion yet: the winner becomes it.
@@ -218,7 +238,7 @@ def should_promote(winner: dict, current, train: pd.DataFrame) -> bool:
         return True
     if current.tags.get("candidate") == winner["name"]:
         return True
-    old = clone(mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{ALIAS}"))
+    old = clone(mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{current.version}"))
     old_folds = cv_scores(old, train[INPUT_COLUMNS], train[config.TARGET])["pr_auc"]
     return passes_rule(winner["folds"]["pr_auc"], old_folds)
 
@@ -370,10 +390,7 @@ def fit_and_register(
     client = MlflowClient()
     # Records which candidate this version is, so a later retrain knows what it replaces.
     client.set_model_version_tag(MODEL_NAME, version, "candidate", winner["name"])
-    try:
-        current = client.get_model_version_by_alias(MODEL_NAME, ALIAS)
-    except mlflow.exceptions.MlflowException:
-        current = None
+    current = champion_version(client)
     promote = should_promote(winner, current, train)
     if promote:
         client.set_registered_model_alias(MODEL_NAME, ALIAS, version)

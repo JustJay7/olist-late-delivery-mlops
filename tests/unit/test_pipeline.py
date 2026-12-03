@@ -4,10 +4,14 @@ import json
 
 import pandas as pd
 import pytest
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, TEMPORARILY_UNAVAILABLE
 
+import flows.serve as serve
 from flows.serve import build_deployments
 from flows.training_flow import (
     add_labelled_orders,
+    champion_version,
     final_fit_rows,
     labelled_orders_from_rows,
     should_promote,
@@ -87,8 +91,46 @@ def test_pipeline_serves_the_retrain_deployment_with_labels():
 
 
 class _Version:
-    def __init__(self, candidate):
+    def __init__(self, candidate, version="1", created_ms=0):
         self.tags = {"candidate": candidate} if candidate else {}
+        self.version = version
+        self.creation_timestamp = created_ms
+
+
+class _Registered:
+    def __init__(self, aliases):
+        self.aliases = aliases
+
+
+class _Client:
+    """Stands in for MlflowClient: either a registry state or an error to raise."""
+
+    def __init__(self, aliases=None, error=None):
+        self.aliases, self.error = aliases, error
+
+    def get_registered_model(self, name):
+        if self.error is not None:
+            raise self.error
+        return _Registered(self.aliases)
+
+    def get_model_version(self, name, version):
+        return _Version("logistic_regression", version)
+
+
+def test_no_registered_model_or_no_alias_means_no_champion():
+    missing = MlflowException("not found", error_code=RESOURCE_DOES_NOT_EXIST)
+    assert champion_version(_Client(error=missing)) is None
+    assert champion_version(_Client(aliases={})) is None
+    assert champion_version(_Client(aliases={"champion": "3"})).version == "3"
+
+
+def test_other_mlflow_errors_are_raised_not_read_as_no_champion(monkeypatch):
+    outage = MlflowException("unavailable", error_code=TEMPORARILY_UNAVAILABLE)
+    with pytest.raises(MlflowException):
+        champion_version(_Client(error=outage))
+    monkeypatch.setattr(serve, "MlflowClient", lambda: _Client(error=outage))
+    with pytest.raises(MlflowException):
+        serve.champion_exists()  # the container restarts instead of training again
 
 
 def test_a_retrain_of_the_champions_model_replaces_it():

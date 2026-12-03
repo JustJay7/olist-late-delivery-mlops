@@ -19,7 +19,7 @@ import mlflow
 from mlflow import MlflowClient
 from prefect import serve
 
-from flows.training_flow import ALIAS, MODEL_NAME, training_flow
+from flows.training_flow import ALIAS, MODEL_NAME, champion_version, training_flow
 
 MONITOR_EVERY_SECONDS = 120
 
@@ -41,12 +41,12 @@ def wait_for(url: str, name: str, timeout_s: int = 300) -> None:
 
 
 def champion_exists() -> bool:
-    """True when the registry already has a version with the alias champion."""
-    try:
-        MlflowClient().get_model_version_by_alias(MODEL_NAME, ALIAS)
-    except mlflow.exceptions.MlflowException:
-        return False
-    return True
+    """True when the registry already has a version with the alias champion.
+
+    Any MLflow error other than "not found" is raised, so the container restarts and checks
+    again, instead of reading a temporary outage as an empty registry and training again.
+    """
+    return champion_version(MlflowClient()) is not None
 
 
 def build_deployments() -> list:
