@@ -1,7 +1,7 @@
 name: CI
 
 # Runs on every push (any branch) and on every PR into main.
-# The ruleset on main requires the `lint` and `unit-tests` jobs to pass before merging.
+# The ruleset on main requires the `lint`, `unit-tests` and `integration` jobs to pass before merging.
 on:
   push:
   pull_request:
@@ -19,8 +19,8 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
       # Only the two lint tools, at the versions pinned in requirements-dev.txt, so this job stays fast.
@@ -31,8 +31,8 @@ jobs:
   unit-tests:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -40,3 +40,36 @@ jobs:
       - run: pip install -r requirements-dev.txt
       - run: pip install -e .
       - run: pytest tests/unit
+
+  # Builds the API image, starts it as a container with the test model from
+  # scripts/make_test_model.py and sends it real HTTP requests (tests/integration).
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: pip install -r requirements-dev.txt
+      - run: pip install -e .
+      - name: Build the API image
+        run: docker build -f services/api/Dockerfile -t olist-api:ci .
+      - name: Make the test model
+        run: python scripts/make_test_model.py "$RUNNER_TEMP/test-model"
+      # MODEL_URI makes the API load this model instead of the MLflow champion, so the test
+      # needs no MLflow or Postgres and only checks the container itself.
+      - name: Start the API container
+        run: >
+          docker run -d --name api -p 8000:8000
+          -e MODEL_URI=/models/test-model
+          -v "$RUNNER_TEMP/test-model:/models/test-model:ro"
+          olist-api:ci
+      - name: Run the integration tests
+        env:
+          INTEGRATION_API_URL: http://localhost:8000
+        run: pytest tests/integration -v
+      - name: Show the API logs if a test failed
+        if: failure()
+        run: docker logs api
