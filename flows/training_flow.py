@@ -7,6 +7,7 @@ and the winner is registered as olist-late-delivery with the alias champion.
 Run locally:  python flows/training_flow.py
 """
 
+import json
 import os
 
 import mlflow
@@ -14,6 +15,8 @@ import numpy as np
 import pandas as pd
 import skops.io as sio
 from mlflow import MlflowClient
+from mlflow.entities.model_registry import ModelVersion
+from mlflow.exceptions import MlflowException
 from mlflow.models import infer_signature
 from prefect import flow, get_run_logger, task
 from prefect.runtime import flow_run
@@ -39,6 +42,22 @@ ALIAS = "champion"
 BASELINE = "b1_baseline"
 REFERENCE = "logistic_regression"
 RS = config.RANDOM_STATE
+
+# A retrain of the champion's own model is compared with the champion on the newest live
+# orders that arrived after the champion was registered: the newest CHECK_SHARE of them are held
+# out of the new fit, so neither model has trained on them, and the retrain still learns from
+# the rest. With fewer than MIN_CHECK_ORDERS held out, the Apr to Jul 2018 holdout is used.
+CHECK_SHARE = 0.3
+MIN_CHECK_ORDERS = 300
+
+# The latest prediction for each live order that already has its true outcome. The API logs
+# predictions (with the 19 inputs as JSON) and the simulator writes labels (db/init.sql).
+LABELLED_ORDERS_SQL = """
+    SELECT DISTINCT ON (p.order_id) p.order_id, p.created_at, p.features, l.is_late
+    FROM predictions AS p
+    JOIN labels AS l USING (order_id)
+    ORDER BY p.order_id, p.created_at DESC
+"""
 
 
 # ---------------------------------------------------------------- candidates (decision 5)
@@ -145,6 +164,123 @@ def cv_scores(model: Pipeline, X: pd.DataFrame, y: pd.Series) -> pd.DataFrame:
     return folds
 
 
+def labelled_orders_from_rows(rows: pd.DataFrame) -> pd.DataFrame:
+    """Turn joined prediction and label rows into training rows (id, time, 19 inputs, target)."""
+    columns = ["order_id", "order_purchase_timestamp", *INPUT_COLUMNS, config.TARGET, "is_live"]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    features = [json.loads(f) if isinstance(f, str) else f for f in rows["features"]]
+    out = pd.DataFrame(features, index=rows.index).reindex(columns=INPUT_COLUMNS)
+    for col, spec in COLUMN_SPECS.items():
+        if spec.kind == "numeric":
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+    out["order_id"] = rows["order_id"].astype(str)
+    # Live orders carry the time they were scored, which keeps them after the 2017-18 history.
+    scored_at = pd.to_datetime(rows["created_at"], utc=True).dt.tz_localize(None)
+    out["order_purchase_timestamp"] = scored_at
+    out[config.TARGET] = rows["is_late"].astype(int)
+    out["is_live"] = True
+    return out[columns]
+
+
+def add_labelled_orders(
+    train: pd.DataFrame, test: pd.DataFrame, labelled: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Append labelled live orders to the training data and drop them from the holdout.
+
+    The simulator replays the Apr to Jul 2018 orders, so without the drop an order could be
+    trained on and then scored again in the holdout check. An order that is also in the history
+    is kept once, as its live row, so no order is trained on twice.
+    """
+    train = train.assign(is_live=False)
+    if labelled.empty:
+        return train, test
+    test = test[~test["order_id"].isin(labelled["order_id"])]
+    history = train[~train["order_id"].isin(labelled["order_id"])]
+    train = pd.concat([history, labelled], ignore_index=True)
+    train = train.sort_values("order_purchase_timestamp", kind="stable").reset_index(drop=True)
+    return train, test
+
+
+def final_fit_rows(train: pd.DataFrame) -> pd.DataFrame:
+    """Rows for the final fit: history minus its last CV_GAP orders, plus every live order.
+
+    The last CV_GAP historical orders had no known outcome on 1 Apr 2018 (D6). Live orders only
+    reach the data once labelled, so all of them are kept.
+    """
+    live = train["is_live"].astype(bool) if "is_live" in train else pd.Series(False, train.index)
+    history = train[~live]
+    return pd.concat([history.iloc[: len(history) - config.CV_GAP], train[live]])
+
+
+def champion_version(client: MlflowClient) -> ModelVersion | None:
+    """The version that has the alias champion, or None when there is none yet.
+
+    Only "the model or the alias does not exist" means no champion. Any other MLflow error
+    (the server restarting, a timeout) is raised, so it can never look like an empty registry
+    and hand the alias to a model that was not checked.
+    """
+    try:
+        registered = client.get_registered_model(MODEL_NAME)
+    except MlflowException as err:
+        if err.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return None
+        raise
+    if ALIAS not in registered.aliases:
+        return None
+    return client.get_model_version(MODEL_NAME, str(registered.aliases[ALIAS]))
+
+
+def fresh_orders(train: pd.DataFrame, current: ModelVersion) -> pd.DataFrame:
+    """Live orders scored after the champion was registered, so the champion never saw them."""
+    if "is_live" not in train:
+        return train.iloc[:0]
+    registered_at = pd.to_datetime(current.creation_timestamp, unit="ms")
+    live = train["is_live"].astype(bool)
+    return train[live & (train["order_purchase_timestamp"] > registered_at)]
+
+
+def comparison_orders(
+    train: pd.DataFrame, test: pd.DataFrame, current: ModelVersion
+) -> tuple[pd.DataFrame, str]:
+    """Orders that neither the champion nor its retrain has trained on, and where they come from.
+
+    The newest live orders show how both models do on today's traffic, which is what a drift
+    retrain is meant to improve. With too few of them, the Apr to Jul 2018 holdout is used.
+    """
+    fresh = fresh_orders(train, current).sort_values("order_purchase_timestamp", kind="stable")
+    newest = fresh.tail(int(len(fresh) * CHECK_SHARE))
+    if len(newest) >= MIN_CHECK_ORDERS and newest[config.TARGET].nunique() == 2:
+        return newest, "newest_live_orders"
+    return test, "holdout_2018"
+
+
+def should_promote(
+    winner: dict,
+    current: ModelVersion | None,
+    train: pd.DataFrame,
+    new_pr_auc: float | None = None,
+    champion_pr_auc: float | None = None,
+) -> bool:
+    """Decide whether the new version takes the champion alias.
+
+    - No champion yet: the winner becomes it.
+    - Same candidate as the champion, retrained on newer data: the same settings would score
+      the same on the same folds, so the CV rule cannot tell them apart. Instead both fitted
+      models are scored on orders neither has trained on, and the retrain takes the alias only
+      if its PR-AUC there is at least the champion's. Newer data alone is not enough.
+    - A different candidate: it must pass the 674 rule against the champion, re-scored on the
+      same data and folds so the comparison is fair.
+    """
+    if current is None:
+        return True
+    if current.tags.get("candidate") == winner["name"]:
+        return new_pr_auc >= champion_pr_auc
+    old = clone(mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{current.version}"))
+    old_folds = cv_scores(old, train[INPUT_COLUMNS], train[config.TARGET])["pr_auc"]
+    return passes_rule(winner["folds"]["pr_auc"], old_folds)
+
+
 # ---------------------------------------------------------------- tasks
 @task
 def ingest() -> pd.DataFrame:
@@ -180,6 +316,37 @@ def split(orders: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Train on purchases before 1 Apr 2018. Later orders are serving traffic, never trained on."""
     orders = orders.sort_values("order_purchase_timestamp", kind="stable")
     return time_split(orders.reset_index(drop=True))
+
+
+@task
+def load_labelled_orders() -> pd.DataFrame:
+    """Read the live orders whose outcome is known from Postgres (the retrain trigger's data)."""
+    import psycopg2  # only the retrain needs a database driver
+
+    conn = psycopg2.connect(
+        host=os.getenv("POSTGRES_HOST", "localhost"),
+        port=int(os.getenv("POSTGRES_PORT", "5432")),
+        dbname=os.environ["POSTGRES_DB"],
+        user=os.environ["POSTGRES_USER"],
+        password=os.environ["POSTGRES_PASSWORD"],
+    )
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(LABELLED_ORDERS_SQL)
+            names = [d[0] for d in cursor.description]
+            rows = pd.DataFrame(cursor.fetchall(), columns=names)
+    finally:
+        conn.close()
+    get_run_logger().info("Loaded %d labelled live orders.", len(rows))
+    return labelled_orders_from_rows(rows)
+
+
+@task
+def extend_training_data(
+    train: pd.DataFrame, test: pd.DataFrame, labelled: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Add the labelled live orders to training, so a retrain learns from the drifted traffic."""
+    return add_labelled_orders(train, test, labelled)
 
 
 @task
@@ -231,8 +398,16 @@ def fit_and_register(
 ) -> str:
     """Refit the winner, register it, and move the alias only if it beats the current champion."""
     logger = get_run_logger()
-    # Leave out the last CV_GAP orders: their outcomes were not yet known on 1 Apr (D6).
-    fit = train.iloc[: len(train) - config.CV_GAP]
+    client = MlflowClient()
+    current = champion_version(client)
+    fit = final_fit_rows(train)
+
+    retrain_of_champion = current is not None and current.tags.get("candidate") == winner["name"]
+    if retrain_of_champion:
+        # Keep the comparison orders out of the new fit, so the check is fair to the champion.
+        check, check_source = comparison_orders(train, test, current)
+        if check_source == "newest_live_orders":
+            fit = fit.drop(index=check.index)
     model = clone(candidates[winner["name"]]).fit(fit[INPUT_COLUMNS], fit[config.TARGET])
 
     train_scores = model.predict_proba(fit[INPUT_COLUMNS])[:, 1]
@@ -246,6 +421,23 @@ def fit_and_register(
         mlflow.log_metric("holdout_pr_auc", average_precision_score(y_test, s_test))
         mlflow.log_metric("holdout_lift", average_precision_score(y_test, s_test) / y_test.mean())
         mlflow.log_metric("holdout_recall_top10", recall_at_budget(y_test, s_test))
+
+        new_pr_auc = champion_pr_auc = None
+        if retrain_of_champion:
+            champion = mlflow.sklearn.load_model(f"models:/{MODEL_NAME}/{current.version}")
+            X_check, y_check = check[INPUT_COLUMNS], check[config.TARGET]
+            new_pr_auc = average_precision_score(y_check, model.predict_proba(X_check)[:, 1])
+            champion_pr_auc = average_precision_score(
+                y_check, champion.predict_proba(X_check)[:, 1]
+            )
+            mlflow.log_metrics(
+                {
+                    "promotion_check_pr_auc": new_pr_auc,
+                    "promotion_check_champion_pr_auc": champion_pr_auc,
+                    "promotion_check_orders": len(check),
+                }
+            )
+            mlflow.set_tag("promotion_check_orders_source", check_source)
         example = fit[INPUT_COLUMNS].head(5)
         info = mlflow.sklearn.log_model(
             model,
@@ -259,18 +451,9 @@ def fit_and_register(
         )
     version = str(info.registered_model_version)
 
-    client = MlflowClient()
-    try:
-        current = client.get_model_version_by_alias(MODEL_NAME, ALIAS)
-    except mlflow.exceptions.MlflowException:
-        current = None
-    if current is None:
-        promote = True
-    else:
-        # Same data, same folds: the current champion is re-scored so the comparison is fair.
-        old = clone(mlflow.sklearn.load_model(f"models:/{MODEL_NAME}@{ALIAS}"))
-        old_folds = cv_scores(old, train[INPUT_COLUMNS], train[config.TARGET])["pr_auc"]
-        promote = passes_rule(winner["folds"]["pr_auc"], old_folds)
+    # Records which candidate this version is, so a later retrain knows what it replaces.
+    client.set_model_version_tag(MODEL_NAME, version, "candidate", winner["name"])
+    promote = should_promote(winner, current, train, new_pr_auc, champion_pr_auc)
     if promote:
         client.set_registered_model_alias(MODEL_NAME, ALIAS, version)
     logger.info(
@@ -281,11 +464,17 @@ def fit_and_register(
 
 # ---------------------------------------------------------------- flow
 @flow(name="training-flow")
-def training_flow() -> str:
-    """Train the four candidates, log them to MLflow and register the champion."""
+def training_flow(use_labels: bool = False) -> str:
+    """Train the four candidates, log them to MLflow and register the champion.
+
+    use_labels: also train on the live orders that already have a true label. The retrain
+    deployment sets it, so a drift-triggered retrain learns from the new traffic.
+    """
     mlflow.set_experiment(EXPERIMENT)
     orders = validate(ingest())
     train, test = split(orders)
+    if use_labels:
+        train, test = extend_training_data(train, test, validate(load_labelled_orders()))
     candidates = make_candidates()
     results = [
         evaluate_candidate(name, model, train, flow_run.get_id() or "local")
