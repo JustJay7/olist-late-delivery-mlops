@@ -61,9 +61,19 @@ def test_live_orders_join_training_and_leave_the_holdout(sample):
     assert train["is_live"].tail(30).all()
 
 
+def test_an_order_in_both_history_and_live_traffic_is_trained_on_once(sample):
+    history, holdout = sample.iloc[:400], sample.iloc[400:]
+    labelled = labelled_orders_from_rows(as_db_rows(history.head(10)))  # already in history
+    train, _ = add_labelled_orders(history, holdout, labelled)
+    assert len(train) == 400 and train["order_id"].is_unique
+    assert train.set_index("order_id").loc[labelled["order_id"], "is_live"].all()
+
+
 def test_final_fit_drops_the_gap_but_keeps_every_live_order(sample):
     history = pd.concat([sample] * 5, ignore_index=True)  # 2,500 historical rows
-    labelled = labelled_orders_from_rows(as_db_rows(sample.head(50)))
+    labelled = labelled_orders_from_rows(as_db_rows(sample.head(50))).assign(
+        order_id=lambda d: "live" + d.index.astype(str)  # new orders, not in the history
+    )
     train, _ = add_labelled_orders(history, sample.iloc[:0], labelled)
     fit = final_fit_rows(train)
     assert len(fit) == len(history) - config.CV_GAP + 50

@@ -180,13 +180,15 @@ def add_labelled_orders(
     """Append labelled live orders to the training data and drop them from the holdout.
 
     The simulator replays the Apr to Jul 2018 orders, so without the drop an order could be
-    trained on and then scored again in the holdout check.
+    trained on and then scored again in the holdout check. An order that is also in the history
+    is kept once, as its live row, so no order is trained on twice.
     """
     train = train.assign(is_live=False)
     if labelled.empty:
         return train, test
     test = test[~test["order_id"].isin(labelled["order_id"])]
-    train = pd.concat([train, labelled], ignore_index=True)
+    history = train[~train["order_id"].isin(labelled["order_id"])]
+    train = pd.concat([history, labelled], ignore_index=True)
     train = train.sort_values("order_purchase_timestamp", kind="stable").reset_index(drop=True)
     return train, test
 
