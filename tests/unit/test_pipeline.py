@@ -10,8 +10,11 @@ from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST, TEMPORARILY_UN
 import flows.serve as serve
 from flows.serve import build_deployments
 from flows.training_flow import (
+    CHECK_SHARE,
+    MIN_CHECK_ORDERS,
     add_labelled_orders,
     champion_version,
+    comparison_orders,
     final_fit_rows,
     labelled_orders_from_rows,
     should_promote,
@@ -133,7 +136,41 @@ def test_other_mlflow_errors_are_raised_not_read_as_no_champion(monkeypatch):
         serve.champion_exists()  # the container restarts instead of training again
 
 
-def test_a_retrain_of_the_champions_model_replaces_it():
-    winner = {"name": "logistic_regression"}
-    assert should_promote(winner, None, train=None)
-    assert should_promote(winner, _Version("logistic_regression"), train=None)
+def test_first_model_becomes_champion():
+    assert should_promote({"name": "logistic_regression"}, None, train=None)
+
+
+def test_a_retrain_of_the_champions_model_must_score_at_least_as_well():
+    winner, current = {"name": "logistic_regression"}, _Version("logistic_regression")
+    assert should_promote(winner, current, None, new_pr_auc=0.17, champion_pr_auc=0.16)
+    assert should_promote(winner, current, None, new_pr_auc=0.16, champion_pr_auc=0.16)
+    assert not should_promote(winner, current, None, new_pr_auc=0.15, champion_pr_auc=0.16)
+
+
+def test_retrain_is_checked_on_live_orders_the_champion_never_saw(sample):
+    history = pd.concat([sample] * 2, ignore_index=True).assign(
+        order_id=lambda d: d["order_id"] + d.index.astype(str)
+    )
+    n_fresh = 1000
+    rows = as_db_rows(pd.concat([sample] * 3, ignore_index=True).iloc[: n_fresh + 100])
+    rows["order_id"] = "live" + rows.index.astype(str)
+    labelled = labelled_orders_from_rows(rows)
+    train, test = add_labelled_orders(history, sample.iloc[:0], labelled)
+    cutoff = labelled["order_purchase_timestamp"].iloc[99]  # champion registered after order 100
+    current = _Version("logistic_regression", created_ms=int(cutoff.value // 1_000_000))
+
+    check, source = comparison_orders(train, test, current)
+    assert source == "newest_live_orders" and len(check) == int(n_fresh * CHECK_SHARE)
+    assert len(check) >= MIN_CHECK_ORDERS and check["is_live"].all()
+    # Only the newest fresh orders are held out; older fresh orders stay in training.
+    fresh = train[train["is_live"] & (train["order_purchase_timestamp"] > cutoff)]
+    assert check["order_purchase_timestamp"].min() >= fresh["order_purchase_timestamp"].quantile(
+        0.6
+    )
+
+
+def test_too_few_fresh_orders_fall_back_to_the_2018_holdout(sample):
+    labelled = labelled_orders_from_rows(as_db_rows(sample.head(50)))
+    train, test = add_labelled_orders(sample.iloc[50:400], sample.iloc[400:], labelled)
+    check, source = comparison_orders(train, test, _Version("logistic_regression"))
+    assert source == "holdout_2018" and check is test
