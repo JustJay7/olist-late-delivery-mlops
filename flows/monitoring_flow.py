@@ -14,6 +14,7 @@ from sklearn.metrics import average_precision_score
 from olist_mlops.config import ROOT
 from olist_mlops.evaluation import recall_at_budget
 from olist_mlops.schema import (
+    COLUMN_SPECS,
     INPUT_COLUMNS,
     NUMERIC_COLUMNS,
     CATEGORICAL_COLUMNS,
@@ -84,13 +85,25 @@ def load_serving_baseline():
 
 @task
 def prepare_current_features(predictions):
-    """Convert stored JSON features into model input columns."""
+    """Convert stored JSON features into typed model input columns."""
     if predictions.empty:
         return pd.DataFrame(columns=INPUT_COLUMNS)
 
     features = pd.DataFrame(predictions["features"].tolist())
+    features = features[INPUT_COLUMNS].copy()
 
-    return features[INPUT_COLUMNS].copy()
+    for column in NUMERIC_COLUMNS:
+        features[column] = pd.to_numeric(features[column], errors="raise")
+
+        if COLUMN_SPECS[column].integer:
+            features[column] = features[column].astype("int32")
+        else:
+            features[column] = features[column].astype("float64")
+
+    for column in CATEGORICAL_COLUMNS:
+        features[column] = features[column].astype("object")
+
+    return features
 
 
 @task

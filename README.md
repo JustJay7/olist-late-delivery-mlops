@@ -234,13 +234,13 @@ The retraining interface and cooldown logic have been tested locally using mocke
 
 ### Validation
 
-Nine monitoring unit tests cover reference data loading, feature conversion, empty predictions, normal and injected drift, performance metrics, insufficient labels, retraining calls, and cooldown decisions.
+Ten monitoring unit tests cover reference data loading, feature conversion, empty predictions, normal and injected drift, performance metrics, insufficient labels, retraining calls, and cooldown decisions.
 
 ```bash
 python -m pytest tests/unit/test_monitoring.py -v
 ```
 
-All nine tests passed locally.
+All ten tests passed locally.
 >
 > TODO (Hasan): the drift scenario and how to reproduce it.
 >

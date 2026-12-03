@@ -22,6 +22,7 @@ psycopg2-binary==2.9.13
 prometheus-fastapi-instrumentator==8.1.0
 hyperopt==0.3.0
 requests==2.34.2
+python-dotenv==1.2.4
 
 # Dev tools named in the syllabus
 pytest==9.2.0

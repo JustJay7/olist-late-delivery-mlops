@@ -136,3 +136,30 @@ def test_retraining_cooldown():
 
         cursor.fetchone.return_value = (True,)
         assert retraining_allowed.fn() is False
+
+
+def test_json_roundtrip_features():
+    import json
+
+    from olist_mlops.schema import COLUMN_SPECS
+
+    baseline = load_serving_baseline.fn()
+
+    payloads = json.loads(baseline.head(10).to_json(orient="records"))
+
+    predictions = pd.DataFrame({"features": payloads})
+    current = prepare_current_features.fn(predictions)
+
+    assert current.shape == (10, 19)
+    assert list(current.columns) == INPUT_COLUMNS
+
+    for column in INPUT_COLUMNS:
+        if COLUMN_SPECS[column].integer:
+            assert str(current[column].dtype) == "int32"
+
+    pd.testing.assert_frame_equal(
+        current,
+        baseline.head(10).reset_index(drop=True),
+        check_dtype=False,
+        check_exact=False,
+    )
