@@ -93,6 +93,12 @@ def test_pipeline_serves_the_retrain_deployment_with_labels():
     assert retrain.parameters == {"use_labels": True}
 
 
+def test_only_one_retrain_runs_at_a_time():
+    retrain = build_deployments()[0]
+    assert retrain.concurrency_limit == 1
+    assert retrain.concurrency_options.collision_strategy == "CANCEL_NEW"
+
+
 class _Version:
     def __init__(self, candidate, version="1", created_ms=0):
         self.tags = {"candidate": candidate} if candidate else {}

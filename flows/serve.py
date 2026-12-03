@@ -18,6 +18,7 @@ import urllib.request
 import mlflow
 from mlflow import MlflowClient
 from prefect import serve
+from prefect.client.schemas.objects import ConcurrencyLimitConfig, ConcurrencyLimitStrategy
 
 from flows.training_flow import ALIAS, MODEL_NAME, champion_version, training_flow
 
@@ -51,7 +52,16 @@ def champion_exists() -> bool:
 
 def build_deployments() -> list:
     """The retrain deployment always; the monitor deployment once Jingyu's flow is in the image."""
-    deployments = [training_flow.to_deployment(name="retrain", parameters={"use_labels": True})]
+    # One retrain at a time: while one is training, a second drift alert is cancelled instead
+    # of starting a parallel retrain that would race the first one for the alias.
+    retrain = training_flow.to_deployment(
+        name="retrain",
+        parameters={"use_labels": True},
+        concurrency_limit=ConcurrencyLimitConfig(
+            limit=1, collision_strategy=ConcurrencyLimitStrategy.CANCEL_NEW
+        ),
+    )
+    deployments = [retrain]
     if importlib.util.find_spec("flows.monitoring_flow") is None:
         print("flows/monitoring_flow.py not found: serving retrain only.", flush=True)
     else:
