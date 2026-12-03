@@ -14,8 +14,6 @@ INSY 684, McGill MMA, Fall 2026. This project takes our INSY 674 model, which fl
 
 ## 1. Problem
 
-## 1. Problem
-
 Olist is a Brazilian marketplace that connects small sellers to customers, and about 7% of its delivered orders (5,987 of 85,371) arrive after the date the customer was promised. A late order costs more than the delay: it drives low review scores, support tickets and lost repeat customers, and by the time it is visibly late it is too late to fix.
 
 **Who uses the model.** Olist's operations team. The model scores every order at the moment its payment is approved and returns the probability that it will be delivered after the promised date. It only uses what is known at approval (price, freight, product size, seller and customer locations, the promised delivery time); anything known later, such as the carrier pickup date or the review, is banned as a feature so the model can't cheat.
