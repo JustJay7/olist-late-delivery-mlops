@@ -182,7 +182,201 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 
 ## 7. Model API
 
-> TODO (Fidan): endpoints, an example request and response, input validation, how the champion is reloaded.
+The FastAPI service in `services/api/` serves the registered MLflow champion and predicts the probability of an order arriving late using information available at order approval. Both the frontend and the traffic simulator send requests to the same API, so all live predictions follow the same validation, preprocessing and logging rules.
+
+**Code.**
+
+| File | What it does |
+|---|---|
+| `main.py` | Defines the endpoints, manages model loading and refresh, generates predictions and handles errors |
+| `schemas.py` | Builds the Pydantic request schema from the shared feature definitions |
+| `model_loader.py` | Loads the MLflow champion, its version and its classification threshold |
+| `database.py` | Connects to PostgreSQL and stores predictions |
+| `Dockerfile` | Packages the API and its dependencies into a Docker image |
+| `requirements.txt` | Pins the API's dependencies |
+
+### Endpoints
+
+| Endpoint | Method | What it does |
+|---|---|---|
+| `/health` | GET | Returns `{"status": "ok"}` if the API is running |
+| `/predict` | POST | Validates an order, predicts late-delivery risk and logs the prediction |
+| `/metrics` | GET | Exposes HTTP request counts, latency and status metrics for Prometheus |
+| `/docs` | GET | Provides interactive Swagger documentation for testing the API |
+
+The API is available at http://localhost:8000. The `/health` endpoint checks whether the API process is running, not whether the model or database is ready.
+
+### Input validation
+
+The API dynamically builds its Pydantic request schema from the 19 input features in `src/olist_mlops/schema.py`. Numerical ranges, integer requirements, allowed categorical values and nullability rules are inherited from the shared schema rather than defined separately in the API. This keeps training and serving input definitions consistent.
+
+Two additional fields are accepted:
+
+- `order_id`: an optional order identifier. If none is supplied, the API generates a UUID.
+- `source`: identifies where the request came from (`frontend`, `simulator` or `simulator-drift`). Defaults to `frontend`.
+
+Invalid requests return HTTP 422 with details identifying the invalid or missing fields. They do not reach the model or get stored in PostgreSQL.
+
+### Example request and response
+
+Send a POST request to `http://localhost:8000/predict`, or use the interactive documentation at http://localhost:8000/docs.
+
+```json
+{
+  "order_id": "example-001",
+  "source": "frontend",
+  "promised_days_from_approval": 10,
+  "approval_lag_hours": 2,
+  "purchase_weekday": 3,
+  "purchase_hour": 14,
+  "item_count": 1,
+  "distinct_product_count": 1,
+  "seller_count": 1,
+  "total_price": 100.0,
+  "total_freight": 15.0,
+  "freight_to_price_ratio": 0.15,
+  "mean_product_weight_g": 500.0,
+  "max_product_weight_g": 500.0,
+  "total_product_volume_cm3": 1000.0,
+  "mean_distance_km": 200.0,
+  "max_distance_km": 200.0,
+  "same_state_item_share": 1.0,
+  "customer_state": "SP",
+  "any_seller_state": "SP",
+  "primary_product_category": "electronics"
+}
+```
+
+Example response (illustrative):
+
+```json
+{
+  "order_id": "example-001",
+  "late_probability": 0.18,
+  "flagged": true,
+  "model_version": "1"
+}
+```
+
+- `late_probability`: the model's estimated probability of late delivery, between 0 and 1.
+- `flagged`: whether the probability meets or exceeds the champion's classification threshold.
+- `model_version`: the exact MLflow model version used to generate the prediction.
+
+The actual probability, flagged status and version depend on the currently registered champion. The classification threshold is retrieved from the model's training run rather than hardcoded at 0.5. It is selected during training based on the 10% flag budget, although the proportion flagged in live traffic can change.
+
+### Model loading and automatic refresh
+
+At startup, `model_loader.py` connects to MLflow and resolves the `champion` alias of the registered `olist-late-delivery` model. It retrieves the exact model version and the `flag_threshold` metric from the corresponding training run.
+
+The registered model is a scikit-learn pipeline containing both preprocessing and classification. The API converts validated inputs into a one-row DataFrame using the shared feature order and calls `predict_proba()`. No preprocessing logic is duplicated in the API.
+
+A background task checks the champion alias every 60 seconds:
+
+1. Resolve the current champion version in MLflow.
+2. Compare it with the version already loaded in memory.
+3. If the version has changed, load the new model and its threshold.
+4. Replace the existing model only after the new one has loaded successfully.
+
+The model, threshold and version are stored together, ensuring that a prediction always uses the threshold associated with its model version. Model loading runs in a separate thread so the refresh does not block the API's asynchronous event loop.
+
+If no model is available, `/predict` returns HTTP 503. If a refresh fails, the API logs the error and continues serving the previously loaded model. The background task retries on the next refresh cycle.
+
+This allows the training flow to promote a new champion without requiring the API container to restart.
+
+### Prediction logging
+
+Every successful prediction in normal operation is stored in the PostgreSQL `predictions` table through `database.py`.
+
+| Column | What it stores |
+|---|---|
+| `id` | Automatically generated database record ID |
+| `created_at` | Timestamp generated by PostgreSQL |
+| `order_id` | Order identifier used to match predictions with labels |
+| `features` | All 19 model input features, stored as JSONB |
+| `late_probability` | Predicted probability of late delivery |
+| `flagged` | Whether the prediction meets the classification threshold |
+| `model_version` | Model version used for the prediction |
+| `source` | Origin of the prediction request |
+
+These records provide the monitoring flow with the live feature distributions needed for drift detection. The `order_id` also allows predictions to be matched with actual delivery outcomes in the `labels` table for performance monitoring.
+
+Database credentials are supplied through environment variables. SQL queries are parameterized to prevent SQL injection through input values, and transactions are committed on success or rolled back on failure. The database connection is closed after each insertion, including when an error occurs.
+
+The API returns a successful prediction only after the database insertion succeeds. If PostgreSQL is unavailable or logging fails, the API records the exception in its application logs and returns HTTP 503. This prevents successful but unrecorded predictions from being silently excluded from monitoring.
+
+### Error handling
+
+| Scenario | HTTP status | Behaviour |
+|---|---|---|
+| Valid prediction and successful logging | 200 | Returns the prediction and stores it in PostgreSQL |
+| Invalid or missing required input | 422 | Returns validation details without generating a prediction |
+| No model available | 503 | Returns a model unavailability message |
+| Database connection or insertion failure | 503 | Logs the error and returns a prediction logging unavailability message |
+| Champion refresh failure | — | Retains the existing model and retries during the next refresh cycle |
+
+### Prometheus monitoring
+
+The API uses `prometheus-fastapi-instrumentator` to expose HTTP metrics through `/metrics`. Prometheus scrapes `api:8000/metrics` every five seconds using the configuration in `monitoring/prometheus/prometheus.yml`.
+
+These metrics track API request volume, response latency and HTTP status codes, providing the operational metrics used by Grafana. This is separate from model monitoring: Prometheus monitors the API's behaviour, while Evidently uses the predictions and labels stored in PostgreSQL to monitor data drift and model performance.
+
+Prometheus is available at http://localhost:9090. For example, the following PromQL query displays the API's request counters:
+
+```promql
+http_requests_total{job="api"}
+```
+
+### Standalone testing
+
+The API can also run independently of Docker, the MLflow server and PostgreSQL using a locally trained test model.
+
+`scripts/make_test_model.py` trains a lightweight logistic regression pipeline using the committed 500-order sample. It uses the shared preprocessing function and saves the trained pipeline and its classification threshold locally.
+
+From the repository root, with the virtual environment activated and development dependencies installed:
+
+**Windows (PowerShell):**
+
+```powershell
+python scripts/make_test_model.py
+$env:MODEL_URI = "./test-model"
+python -m uvicorn services.api.main:app --port 8000
+```
+
+**Linux/macOS:**
+
+```bash
+python scripts/make_test_model.py
+export MODEL_URI="./test-model"
+python -m uvicorn services.api.main:app --port 8000
+```
+
+The model output directory must not already exist when running the generation script. If needed, supply a different output path to the script and update `MODEL_URI` accordingly.
+
+When `MODEL_URI` is set, the API bypasses the MLflow registry and loads the local model directly. The model version is returned as `test`, and prediction information is written to application logs instead of PostgreSQL. This keeps local test predictions out of the monitoring database.
+
+The API can then be tested through http://localhost:8000/docs.
+
+After testing, stop Uvicorn and remove the override:
+
+```powershell
+Remove-Item Env:MODEL_URI
+```
+
+On Linux/macOS:
+
+```bash
+unset MODEL_URI
+```
+
+The `MODEL_URI` override is intended exclusively for development and testing and must not be enabled during normal deployment. Generated test models are local artifacts and should not be committed to Git.
+
+### Verification
+
+The API was tested at three levels:
+
+- **Unit tests:** mock the model and database interactions to verify endpoint behaviour, validation, prediction logging and error handling without external services.
+- **Model serving tests:** train and serve a real model using the 500-order sample, check that probabilities are between 0 and 1, and verify that shorter promised delivery windows increase predicted risk for an otherwise identical order.
+- **Docker integration tests:** serve the registered MLflow champion, verify automatic model switching, confirm Prometheus scraping and check that predictions are successfully inserted into PostgreSQL.
 
 ## 8. Frontend
 
@@ -201,6 +395,7 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 > TODO (Jay): the CI and CD workflows, branch rules, and where the images are published.
 
 ## 11. Tests
+
 > TODO (everyone): one line per test file: what it checks and why it matters.
 
 - `test_data.py`: the late definition and population rules, and that the raw data gives exactly 85,371 orders and the 64,038 / 21,333 split.
@@ -210,6 +405,9 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 - `test_features.py`: the schema has the 19 inputs, every input gets a preprocessing step, nothing is left empty after preprocessing, unseen categories don't crash, `purchase_month` is dropped and states are limited to Brazil.
 - `test_reference_data.py`: the 5,000 / 16,333 split has no overlap, the committed baseline matches it, the CI sample has 500 orders with both classes, and each zip prefix appears once.
 - `test_validation.py`: all 85,371 orders pass `validate()`; a missing column, out-of-range value, unknown state, empty price or price of 0 is rejected with the column named; the form builds the expected inputs in Brazil time.
+- `test_api.py`: checks the health and prediction endpoints, shared input validation, generated order IDs, Prometheus metrics, prediction logging arguments, and HTTP 503 responses when the model or database is unavailable.
+- `test_model_serving.py`: trains and serves a real model using the committed 500-order sample, checks probability bounds and the relationship between promised delivery windows and predicted risk, and verifies standalone operation without PostgreSQL.
+- `test_database.py`: checks parameterized SQL insertion, JSON feature adaptation, transaction context handling, exception propagation and database connection cleanup on success and failure.
 
 ## 12. How we worked
 
