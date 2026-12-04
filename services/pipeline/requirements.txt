@@ -10,3 +10,4 @@ evidently==0.7.23
 psycopg2-binary==2.9.13
 hyperopt==0.3.0
 requests==2.34.2
+python-dotenv==1.2.4

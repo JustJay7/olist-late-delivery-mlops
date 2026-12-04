@@ -9,6 +9,11 @@ CREATE TABLE IF NOT EXISTS predictions (
     flagged BOOLEAN NOT NULL,
     model_version TEXT NOT NULL,
     source TEXT NOT NULL DEFAULT 'frontend'
+        CHECK (source IN (
+            'frontend',
+            'simulator',
+            'simulator-drift'
+        ))
 );
 
 -- Support efficient retrieval of recent predictions.
