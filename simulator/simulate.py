@@ -20,25 +20,18 @@ import pandas as pd
 import requests
 
 from olist_mlops.ingest import build_orders, split_serving
-from olist_mlops.schema import COLUMN_SPECS, INPUT_COLUMNS, TARGET
+from olist_mlops.schema import INPUT_COLUMNS, TARGET
 
-# The drift scenario: a holiday surge handled by a new long-haul carrier. Olist starts promising
-# faster delivery, payment approval backs up, and more orders ship from distant, out-of-state
-# sellers at twice the freight cost. 7 of the 19 inputs move, a share of 0.37, which is above
-# the 0.25 DRIFT_THRESHOLD in .env, so monitoring should raise an alert and start a retrain.
-PROMISE_FACTOR = 0.6  # promises are 40% shorter
-EXTRA_APPROVAL_HOURS = 36.0  # a day and a half of payment backlog
-FREIGHT_FACTOR = 2.0  # freight doubles; prices stay the same
-DISTANCE_FACTOR = 1.6  # sellers are 60% further away
-DRIFTED_COLUMNS = (
-    "promised_days_from_approval",
-    "approval_lag_hours",
-    "total_freight",
-    "freight_to_price_ratio",
-    "mean_distance_km",
-    "max_distance_km",
-    "same_state_item_share",
-)
+# The drift scenario (playbook decision 10): resample the replay orders so that north-eastern
+# customers, long routes and May 2018 (the truckers' strike) turn up more often. The orders are
+# real and unchanged, so each one keeps its true outcome, and the late rate rises with the data
+# (about 4% to 8%), which lets monitoring see model performance drop as well as data drift.
+NORTH_EAST = {"AL", "BA", "CE", "MA", "PB", "PE", "PI", "RN", "SE"}
+NORTH_EAST_WEIGHT = 5
+LONG_ROUTE_KM = 889
+LONG_ROUTE_WEIGHT = 3
+STRIKE_MONTH = 5
+STRIKE_WEIGHT = 2
 
 LABEL_BATCH = 100  # labels are written every 100 accepted orders, so a stopped run keeps most
 
@@ -49,40 +42,28 @@ def load_replay() -> pd.DataFrame:
     return replay
 
 
-def pick_orders(replay: pd.DataFrame, n: int, seed: int | None = None) -> pd.DataFrame:
+def drift_weights(orders: pd.DataFrame) -> pd.Series:
+    """How much more often each order is picked under --drift (1 for an ordinary order)."""
+    weights = pd.Series(1.0, index=orders.index)
+    weights[orders["customer_state"].isin(NORTH_EAST)] *= NORTH_EAST_WEIGHT
+    # A missing distance compares as False, so an order without one is never up-weighted.
+    weights[orders["max_distance_km"] > LONG_ROUTE_KM] *= LONG_ROUTE_WEIGHT
+    weights[orders["order_purchase_timestamp"].dt.month == STRIKE_MONTH] *= STRIKE_WEIGHT
+    return weights
+
+
+def pick_orders(
+    replay: pd.DataFrame, n: int, seed: int | None = None, drift: bool = False
+) -> pd.DataFrame:
     """A random sample of n orders, sent in purchase order.
 
     Random rather than the first n, so normal traffic covers Apr-Jul like the baseline does.
-    Replaying only April would look like drift to monitoring even without --drift.
+    Replaying only April would look like drift to monitoring even without --drift. With drift,
+    the sample is weighted by drift_weights(); no order is picked twice in one run.
     """
-    picked = replay.sample(n=min(n, len(replay)), random_state=seed)
+    weights = drift_weights(replay) if drift else None
+    picked = replay.sample(n=min(n, len(replay)), weights=weights, random_state=seed)
     return picked.sort_values("order_purchase_timestamp")
-
-
-def _clip(values: pd.Series, column: str) -> pd.Series:
-    """Keep a drifted value inside the schema range, so the API accepts every drifted order."""
-    spec = COLUMN_SPECS[column]
-    return values.clip(lower=spec.min, upper=spec.max)
-
-
-def inject_drift(orders: pd.DataFrame) -> pd.DataFrame:
-    """Return a copy of orders with the drift scenario applied to DRIFTED_COLUMNS only."""
-    out = orders.copy()
-    out["promised_days_from_approval"] = _clip(
-        out["promised_days_from_approval"] * PROMISE_FACTOR, "promised_days_from_approval"
-    )
-    out["approval_lag_hours"] = _clip(
-        out["approval_lag_hours"] + EXTRA_APPROVAL_HOURS, "approval_lag_hours"
-    )
-    out["total_freight"] = _clip(out["total_freight"] * FREIGHT_FACTOR, "total_freight")
-    # Freight doubles and price does not, so the ratio doubles with it.
-    out["freight_to_price_ratio"] = _clip(
-        out["freight_to_price_ratio"] * FREIGHT_FACTOR, "freight_to_price_ratio"
-    )
-    for column in ("mean_distance_km", "max_distance_km"):
-        out[column] = _clip(out[column] * DISTANCE_FACTOR, column)  # missing stays missing
-    out["same_state_item_share"] = 0.0  # every item now ships from another state
-    return out
 
 
 def to_payloads(orders: pd.DataFrame, source: str) -> list[dict]:
@@ -182,9 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     source = "simulator-drift" if args.drift else "simulator"
 
-    orders = pick_orders(load_replay(), args.n, args.seed)
-    if args.drift:
-        orders = inject_drift(orders)
+    orders = pick_orders(load_replay(), args.n, args.seed, drift=args.drift)
     payloads = to_payloads(orders, source)
     is_late = dict(zip(orders["order_id"], orders[TARGET].astype(bool)))
 
