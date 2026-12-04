@@ -108,6 +108,19 @@ services:
       mlflow:
         condition: service_healthy
 
+  frontend:
+    # The order form at http://localhost:8080. Built from the repo root: it needs src/ and data/.
+    build:
+      context: .
+      dockerfile: services/frontend/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      API_URL: ${API_URL}
+    depends_on:
+      # The page still opens if the API is down; it then says the API can't be reached.
+      - api
+
   prometheus:
     image: prom/prometheus:v3.5.0
     ports:
