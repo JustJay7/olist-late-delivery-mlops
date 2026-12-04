@@ -45,11 +45,12 @@ flowchart LR
   mon -->|read predictions + labels| pg
   mon -->|drift + performance metrics| pg
   mon -->|drift above threshold| train
+  pg -->|labelled live orders| train
   prom --> graf[Grafana dashboards + alerts]
   pg --> graf
 ```
 
-A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction, the monitoring flow measures drift and performance from those logs, and when drift crosses the threshold it starts the training flow again.
+A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction, the monitoring flow measures drift and performance from those logs, and when drift crosses the threshold it starts the training flow again, which retrains on the live orders whose outcome is now known.
 
 ## 3. Run it locally
 
@@ -186,7 +187,7 @@ To run it on a laptop: start MLflow and Prefect (section 3), then `python -m flo
 
 ![MLflow registry: olist-late-delivery version 1 with alias champion](docs/images/mlflow_registry.png)
 
-![Prefect: the training flow run and its 9 tasks](docs/images/prefect_flow.png)
+![Prefect: the training flow run and its 10 tasks, including the Hyperopt sweep](docs/images/prefect_flow.png)
 
 ### Pipeline container and retraining
 
@@ -611,6 +612,9 @@ The images are public and listed under the repo's Packages, for example `docker 
 - `test_ingest.py`: `build_orders()` rebuilds the 674 dataset (85,371 orders, 5,986 late) in time order, and the distance formula is right.
 - `test_integration.py`: the feature join keeps every order and its label, and fails if orders are missing.
 - `test_evaluation.py`: recall in the top 10% counts only the flagged orders, and the scorers work in cross-validation.
+- `test_training.py`: model vs baseline: the logistic regression beats B1 on unseen orders, and the champion rule needs a win in 4 of 5 folds with a mean gain above one standard error, so an identical model never replaces the champion.
+- `test_pipeline.py`: labelled live orders from Postgres become valid training rows, join training once and leave the holdout; the final fit keeps every live order; the pipeline serves the retrain deployment with labels, one run at a time; only a missing model or alias counts as no champion; a retrain of the champion's model is promoted only if it scores at least as well on orders neither model trained on.
+- `test_experiments.py`: every Brazilian state belongs to exactly one region, recall per region counts only flagged late orders, the Hyperopt sweep builds the 674 logistic regression with each trial's settings, and the importance plot has one bar per input.
 - `test_features.py`: the schema has the 19 inputs, every input gets a preprocessing step, nothing is left empty after preprocessing, unseen categories don't crash, `purchase_month` is dropped and states are limited to Brazil.
 - `test_reference_data.py`: the 5,000 / 16,333 split has no overlap, the committed baseline matches it, the CI sample has 500 orders with both classes, and each zip prefix appears once.
 - `test_validation.py`: all 85,371 orders pass `validate()`; a missing column, out-of-range value, unknown state, empty price or price of 0 is rejected with the column named; the form builds the expected inputs in Brazil time.
@@ -624,3 +628,17 @@ The images are public and listed under the repo's Packages, for example `docker 
 ## 12. How we worked
 
 One feature branch per change, named `feature/your-task` (or `fix/`, `test/`, `docs/`). Every change goes through a pull request that a teammate reviews with real comments, CI must pass before merging, and merges use merge commits, never squash. Secrets live only in `.env` locally and in GitHub Actions secrets.
+
+### Work breakdown
+
+Each person owned one part of the system and reviewed other people's pull requests. The PR numbers link the work to its history.
+
+| Member | GitHub | What they built | Main PRs |
+| --- | --- | --- | --- |
+| Jay Malhotra | @JustJay7 | Repository setup, CI workflow and branch protection, the Docker Compose stack (Postgres, MLflow, Prefect), CD publishing the images to GHCR, the integration test, the CI/CD section | #25, #37, #42, #48, #50 |
+| Mia Scalabrin | @MiaMakarov | Data layer: the 19-input schema and preprocessing, the ported 674 data and evaluation modules, `build_orders()` ingestion, the serving baseline split, `validate()` and `single_item_order()`, the data section | #17 to #21, #28, #29, #36 |
+| Tasnim Hassan | @tasnimrh | Training: the Prefect training flow with 4 candidates in MLflow and the champion in the registry, the pipeline container that trains the first model and serves the retrain and monitor deployments, retraining on labelled live orders with a promotion check, the Hyperopt sweep, fairness by region and permutation importance, the training section | #22, #23, #38, #39 |
+| Fidan Shiraliyeva | @shiraliyeva (commits as @fshrlyva) | Model API: FastAPI with input validation, loading and refreshing the champion, Prometheus metrics and prediction logging to Postgres, the API section | #24, #26, #41 |
+| Jingyu Wu | @Jing-yu-Wu | Monitoring: the Postgres schema for predictions, labels and metrics, and the monitoring flow that computes Evidently drift and performance, stores them and triggers the retrain | #27, #34 |
+| Hasan Malik | @Hasan8036 | Traffic simulator with the drift switch and true labels, the problem section | #33, #40, #49 |
+| Peace Isaac | @LoluPH | Frontend: the Flask form and result pages and their container; Grafana datasources, dashboard and alert rules as code; the frontend and Grafana sections | #30, #31, #35, #43 to #47 |
