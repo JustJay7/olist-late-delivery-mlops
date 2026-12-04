@@ -1,8 +1,8 @@
 """Turns the one-item web form into the 19 model inputs the API expects.
 
-The features come from features.single_item_order(), the same function the simulator uses, so
-the frontend can't compute them differently. This module only reads the form and puts its
-errors back on the field the user typed.
+The features come from features.single_item_order(), which reads the same schema.py as training
+and the API, so the frontend has no feature code of its own. This module only reads the form and
+puts its errors back on the field the user typed.
 """
 
 import re
@@ -65,6 +65,14 @@ COLUMN_TO_FIELD = {
     "primary_product_category": "category",
 }
 
+# Inputs computed from several fields: say what the user typed is too much, not the computed value.
+DERIVED_LIMITS = {
+    "freight_to_price_ratio": "freight can't be more than {max:,.0f} times the price",
+    "total_product_volume_cm3": (
+        "the box is too large: length x width x height can't be more than {max:,.0f} cm3"
+    ),
+}
+
 # single_item_order() and validate() start every error with the column they reject.
 COLUMN_ERROR = re.compile(r"Column '(\w+)'[:\s]*(.*)")
 
@@ -111,7 +119,10 @@ def _form_error(err: ValueError) -> FormError:
     column, reason = match.groups()
     if reason.startswith("has values outside"):
         spec = COLUMN_SPECS[column]
-        reason = f"must be between {spec.min:g} and {spec.max:g}"
+        if column in DERIVED_LIMITS:
+            reason = DERIVED_LIMITS[column].format(max=spec.max)
+        else:
+            reason = f"must be between {spec.min:,.0f} and {spec.max:,.0f}"
     elif reason.startswith("has values that are not allowed"):
         reason = "is not one of the allowed values"
     return FormError(COLUMN_TO_FIELD[column], f"{reason} ({column}).")
