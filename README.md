@@ -45,11 +45,12 @@ flowchart LR
   mon -->|read predictions + labels| pg
   mon -->|drift + performance metrics| pg
   mon -->|drift above threshold| train
+  pg -->|labelled live orders| train
   prom --> graf[Grafana dashboards + alerts]
   pg --> graf
 ```
 
-A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction, the monitoring flow measures drift and performance from those logs, and when drift crosses the threshold it starts the training flow again.
+A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction, the monitoring flow measures drift and performance from those logs, and when drift crosses the threshold it starts the training flow again, which retrains on the live orders whose outcome is now known.
 
 ## 3. Run it locally
 
