@@ -30,7 +30,7 @@ def test_build_order_single_item_features(form):
     assert order["same_state_item_share"] == 0.0  # RJ customer, SP seller
     assert 300 < order["mean_distance_km"] < 450  # Rio de Janeiro to Campinas
     assert order["max_distance_km"] == order["mean_distance_km"]
-    assert order["approval_lag_hours"] == TYPICAL_APPROVAL_LAG_HOURS  # same as the simulator
+    assert order["approval_lag_hours"] == TYPICAL_APPROVAL_LAG_HOURS  # typical training lag
 
 
 def test_build_order_same_state_and_unknown_zip(form):
@@ -87,3 +87,24 @@ def test_out_of_range_value_is_put_back_on_its_field(form):
     assert str(err.value) == (
         "Promised delivery (days): must be between 0 and 365 (promised_days_from_approval)."
     )
+
+
+@pytest.mark.parametrize(
+    "changes, field, message",
+    [
+        ({"price": "1", "freight": "200"}, "freight", "can't be more than 100 times the price"),
+        (
+            {"length_cm": "1000", "width_cm": "1000", "height_cm": "100"},
+            "length_cm",
+            "the box is too large: length x width x height can't be more than 10,000,000 cm3",
+        ),
+    ],
+)
+def test_limit_on_a_computed_input_names_what_the_user_typed(form, changes, field, message):
+    form.update(changes)
+
+    with pytest.raises(FormError) as err:
+        build_order(form)
+
+    assert err.value.field == field
+    assert message in str(err.value)
