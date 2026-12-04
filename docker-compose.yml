@@ -108,6 +108,19 @@ services:
       mlflow:
         condition: service_healthy
 
+  frontend:
+    # The order form at http://localhost:8080. Built from the repo root: it needs src/ and data/.
+    build:
+      context: .
+      dockerfile: services/frontend/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      API_URL: ${API_URL}
+    depends_on:
+      # The page still opens if the API is down; it then says the API can't be reached.
+      - api
+
   prometheus:
     image: prom/prometheus:v3.5.0
     ports:
@@ -117,6 +130,31 @@ services:
       - prometheusdata:/prometheus
     depends_on:
       - api
+
+  grafana:
+    image: grafana/grafana:13.3.2
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GF_SECURITY_ADMIN_PASSWORD:?copy .env.example to .env first}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # Don't download optional plugins at startup: slower, noisy, and none are used here
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/olist-model.json
+      # Read by provisioning/datasources/datasources.yml to log in to Postgres
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      # Datasources, the dashboard and the alert rules are all code: nothing is set up by hand
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    depends_on:
+      postgres:
+        condition: service_healthy
+      prometheus:
+        condition: service_started
 
   # Replays unseen 2018 orders to the API as live traffic and writes their true labels to
   # Postgres. Not started by `up`; the profile keeps it out until you run it:
@@ -142,7 +180,9 @@ services:
       api:
         condition: service_started
 
+
 volumes:
   pgdata:
   mlartifacts:
   prometheusdata:
+  grafanadata:

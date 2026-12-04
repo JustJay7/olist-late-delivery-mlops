@@ -132,3 +132,13 @@ def test_out_of_range_value_never_reaches_api(form, api):
     assert response.status_code == 400
     assert b"must be between 0 and 365" in response.data
     assert api.calls == []
+
+
+def test_api_that_cannot_log_says_so(form, api):
+    api.reply = FakeResponse(503, {"detail": "Prediction logging is unavailable"})
+
+    response = client.post("/predict", data=form)
+
+    assert response.status_code == 503
+    assert b"can&#39;t score orders right now (Prediction logging is unavailable)" in response.data
+    assert b"no model loaded" not in response.data
