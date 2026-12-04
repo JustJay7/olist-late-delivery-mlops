@@ -1,0 +1,10 @@
+apiVersion: 1
+
+providers:
+  - name: olist
+    folder: Olist late delivery
+    type: file
+    # Edits made in the UI are not saved back: change the JSON file and restart Grafana.
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards
