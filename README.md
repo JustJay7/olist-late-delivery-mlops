@@ -186,15 +186,67 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 
 ## 8. Frontend
 
-> TODO (Peace): what the form asks for, a screenshot of a prediction and of a validation error.
+A Flask page at http://localhost:8080 where someone on the operations team scores one order and gets the answer in plain words. It runs in its own container and calls the model API; it never loads the model itself.
+
+**What the form asks for.** One single-item order, in three groups:
+
+| Group | Fields |
+| --- | --- |
+| Route | Customer zip prefix and state, seller zip prefix and state |
+| Item | Product category, price and freight (R$), weight (g), length, width and height (cm) |
+| Promise | Promised delivery, in days |
+
+The form opens filled in with a typical order from the training data (a Rio de Janeiro customer buying from a seller in Campinas), so it can be scored straight away. Prices accept a decimal comma, as Brazilian users type them.
+
+**How an order becomes a prediction.**
+
+1. `services/frontend/order.py` reads the form and passes it to `features.single_item_order()` (section 5). It lives with the training features and reads the same `schema.py` as training and the API, so the frontend has no feature code of its own to drift out of step. The order is timed now, in Brazil time like the training data. The approval lag is the typical 0.3 hours from training, and a zip prefix that isn't in the location table leaves the distance empty for the model to impute.
+2. `single_item_order()` checks the inputs with `validate()`, the same rules as the API. A bad value is shown on the field the user typed and never reaches the API.
+3. `services/frontend/app.py` posts the 19 inputs to `POST /predict`, tagged `source=frontend` so the monitoring can tell users from the simulator.
+4. The result page gives the risk and whether the order is in the riskiest 10%, which is what the operations team acts on. A probability like 17% sounds low, but only 7% of the 85,371 orders arrived late, so 17% is more than twice the usual risk.
+
+![Frontend: an order scored by champion version 1, likely late and in the riskiest 10%](docs/images/frontend_prediction.png)
+
+**When something goes wrong,** the page says what happened instead of failing:
+
+| Situation | What the user sees |
+| --- | --- |
+| A value is not a number, missing or out of range | The message on that field, highlighted in red; nothing is sent to the API |
+| The API rejects an input (422) | Which form field it came from and why |
+| The API is running but no model is loaded yet (503) | That the first training run takes a few minutes |
+| The API can't be reached | That the API is down, and to try again in a minute |
+
+![Frontend: 400 promised days rejected on the field before reaching the API](docs/images/frontend_validation_error.png)
+
+Tests: `test_frontend_order.py` and `test_frontend_app.py` (section 11).
 
 ## 9. Monitoring and drift
 
 > TODO (Jingyu): training-serving skew vs drift, Evidently's tests at our window size, the measured drift shares and the threshold.
 >
 > TODO (Hasan): the drift scenario and how to reproduce it.
->
-> TODO (Peace): dashboard screenshots under normal traffic and after drift, the alert firing, and the retrain run in Prefect.
+
+### Dashboard and alerts
+
+Grafana at http://localhost:3000 (user `admin`, password `GF_SECURITY_ADMIN_PASSWORD` from `.env`) opens on the "Olist late delivery: API and model" dashboard. Everything in it is code in `monitoring/grafana/`: the two datasources, the dashboard JSON and the alert rules are loaded when the container starts, so a fresh clone shows the same dashboard with no clicking. The dashboard can't be edited in the UI; change the JSON and restart Grafana, so the repo stays the only copy.
+
+| Panel | Source | What it shows |
+| --- | --- | --- |
+| Request rate | Prometheus | Requests per second to `/predict`, split into 2xx, 4xx (bad input) and 5xx (failed) |
+| p95 latency | Prometheus | 95% of predictions are answered faster than this |
+| Error rate | Prometheus | Share of `/predict` requests that failed with a 5xx, with the 5% alert line |
+| Drift | Postgres `drift_metrics` | Share of the 19 inputs that drifted in each monitoring run, with the 0.25 threshold line |
+| PR-AUC | Postgres `performance_metrics` | PR-AUC on live orders whose delivery outcome is now known |
+| Recall in the riskiest 10% | Postgres `performance_metrics` | Share of the late orders the model put in its riskiest 10% |
+
+Two alerts, each firing after its condition has held for 2 minutes:
+
+- **Drift share above threshold:** the latest monitoring run found more than 25% of the inputs drifted. This is the same threshold that starts a retrain (`DRIFT_THRESHOLD` in `.env`). Grafana doesn't read environment variables in alert files, so the alert writes 0.25 directly, with a comment to keep the two equal.
+- **API error rate above 5%:** more than 5% of `/predict` requests failed with a 5xx. A 503 counts: it means no model is loaded, so users get no prediction. Bad input (4xx) doesn't count; that's the user's mistake, not an outage.
+
+The alerts show as Firing under Alerting > Alert rules. No contact point is set up, so they aren't sent anywhere; on a real team they would go to Slack or email.
+
+> TODO (Peace, after the drift demo in #15): dashboard under normal traffic and after drift, the drift alert firing, and the retrain run in Prefect.
 
 ## 10. CI/CD
 
@@ -210,6 +262,8 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 - `test_features.py`: the schema has the 19 inputs, every input gets a preprocessing step, nothing is left empty after preprocessing, unseen categories don't crash, `purchase_month` is dropped and states are limited to Brazil.
 - `test_reference_data.py`: the 5,000 / 16,333 split has no overlap, the committed baseline matches it, the CI sample has 500 orders with both classes, and each zip prefix appears once.
 - `test_validation.py`: all 85,371 orders pass `validate()`; a missing column, out-of-range value, unknown state, empty price or price of 0 is rejected with the column named; the form builds the expected inputs in Brazil time.
+- `test_frontend_order.py`: the form gives exactly the 19 inputs the API accepts, as plain JSON with no NaN, in Brazil time and with the training approval lag; a bad or out-of-range value is reported on the form field the user typed.
+- `test_frontend_app.py`: the result page says "Likely late" or "Probably on time" with the risk; a bad value never reaches the API; an API 422, a 503 with no model and an unreachable API each show a clear message instead of an error page.
 
 ## 12. How we worked
 
