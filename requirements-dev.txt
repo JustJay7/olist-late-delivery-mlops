@@ -7,9 +7,15 @@
 #   pandas stays on 2.x: evidently 0.7.23 fails to import with pandas 3.
 #   fastapi stays below 0.151: prefect 3.9.4 requires it.
 #   numpy 2.4.x: numpy 2.5 makes pandas 2.3.3 raise deprecation warnings.
+#   opentelemetry 1.45.x: 1.46.0 (Dec 4) breaks every FastAPI app with "get_logger() takes
+#   1 positional argument", and fastapi, prefect and mlflow all pull it in unpinned.
 pandas==2.3.3
 numpy==2.4.6
 fastapi==0.150.0
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
+opentelemetry-proto==1.45.3
+opentelemetry-semantic-conventions==0.66b3
 
 scikit-learn==1.9.1
 pyarrow==26.0.1

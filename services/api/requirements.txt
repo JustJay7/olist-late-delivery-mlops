@@ -5,3 +5,8 @@ scikit-learn==1.9.1
 mlflow==3.18.0
 psycopg2-binary==2.9.13
 prometheus-fastapi-instrumentator==8.1.0
+# opentelemetry 1.46.0 breaks FastAPI (see requirements-dev.txt)
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
+opentelemetry-proto==1.45.3
+opentelemetry-semantic-conventions==0.66b3

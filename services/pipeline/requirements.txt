@@ -11,3 +11,8 @@ psycopg2-binary==2.9.13
 hyperopt==0.3.0
 requests==2.34.2
 python-dotenv==1.2.4
+# opentelemetry 1.46.0 breaks FastAPI, which prefect uses (see requirements-dev.txt)
+opentelemetry-api==1.45.3
+opentelemetry-sdk==1.45.3
+opentelemetry-proto==1.45.3
+opentelemetry-semantic-conventions==0.66b3
