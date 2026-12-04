@@ -1,6 +1,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -31,6 +32,8 @@ def test_model_path(tmp_path_factory):
 @pytest.fixture
 def real_client(monkeypatch, test_model_path):
     monkeypatch.setenv("MODEL_URI", str(test_model_path))
+
+    monkeypatch.setattr("services.api.main.log_prediction", Mock())
 
     with TestClient(app) as client:
         yield client
@@ -98,3 +101,17 @@ def test_shorter_window_increases_risk(real_client, valid_order):
         probabilities.append(response.json()["late_probability"])
 
     assert probabilities[0] > probabilities[1] > probabilities[2]
+
+
+def test_standalone_prediction_without_database(real_client, valid_order, monkeypatch):
+    mock_log = Mock()
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    response = real_client.post("/predict", json=valid_order)
+
+    assert response.status_code == 200
+    assert response.json()["model_version"] == "test"
+
+    # Standalone test predictions must not access PostgreSQL.
+    mock_log.assert_not_called()

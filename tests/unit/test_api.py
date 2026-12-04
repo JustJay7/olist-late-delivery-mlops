@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+import psycopg2
 
 from olist_mlops.schema import INPUT_COLUMNS
 from services.api.main import app
@@ -27,6 +28,7 @@ def client(monkeypatch):
         lambda current_version=None: (loaded_model if current_version != "1" else None),
     )
 
+    monkeypatch.setattr("services.api.main.log_prediction", Mock())
     with TestClient(app) as test_client:
         yield test_client
 
@@ -190,3 +192,83 @@ def test_metrics(client):
 
     assert response.status_code == 200
     assert "http_requests_total" in response.text
+
+
+def test_prediction_logging(client, valid_order, monkeypatch):
+    mock_log = Mock()
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    valid_order["order_id"] = "logging-test-001"
+    valid_order["source"] = "simulator"
+
+    response = client.post("/predict", json=valid_order)
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    mock_log.assert_called_once_with(
+        order_id="logging-test-001",
+        features={column: valid_order[column] for column in INPUT_COLUMNS},
+        late_probability=result["late_probability"],
+        flagged=result["flagged"],
+        model_version=result["model_version"],
+        source="simulator",
+    )
+
+
+def test_generated_order_id_logging(client, valid_order, monkeypatch):
+    mock_log = Mock()
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    response = client.post("/predict", json=valid_order)
+
+    assert response.status_code == 200
+
+    result = response.json()
+
+    mock_log.assert_called_once()
+
+    assert result["order_id"]
+    assert mock_log.call_args.kwargs["order_id"] == result["order_id"]
+
+
+def test_prediction_logging_failure(client, valid_order, monkeypatch):
+    mock_log = Mock(side_effect=psycopg2.OperationalError("Database unavailable"))
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    response = client.post("/predict", json=valid_order)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Prediction logging is unavailable"}
+
+    mock_log.assert_called_once()
+
+
+def test_invalid_order_not_logged(client, valid_order, monkeypatch):
+    mock_log = Mock()
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    valid_order["purchase_hour"] = 25
+
+    response = client.post("/predict", json=valid_order)
+
+    assert response.status_code == 422
+    mock_log.assert_not_called()
+
+
+def test_unavailable_model_not_logged(client, valid_order, monkeypatch):
+    mock_log = Mock()
+
+    monkeypatch.setattr("services.api.main.log_prediction", mock_log)
+
+    app.state.loaded_model = None
+
+    response = client.post("/predict", json=valid_order)
+
+    assert response.status_code == 503
+    mock_log.assert_not_called()
