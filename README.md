@@ -571,7 +571,25 @@ Two alerts, each firing after its condition has held for 2 minutes:
 
 The alerts show as Firing under Alerting > Alert rules. No contact point is set up, so they aren't sent anywhere; on a real team they would go to Slack or email.
 
-> TODO (Peace, after the drift demo in #15): dashboard under normal traffic and after drift, the drift alert firing, and the retrain run in Prefect.
+### The drift demo, end to end
+
+We ran the two simulator commands above against the full stack and recorded each step.
+
+**1. Normal traffic.** 500 normal orders arrive at about 8 requests per second. The next monitoring run finds about 5% of the inputs drifted, well under the dashed 25% line, so nothing happens.
+
+![Grafana after 500 normal orders: drift about 5%, under the 25% line](docs/images/drift_demo_normal.jpg)
+
+**2. Drifted traffic.** A few minutes later, 500 drifted orders arrive (the second spike). The drift share jumps to about 48%, above the line. Recall in the riskiest 10% drops from about 36% to 22%: the model misses more of the late orders in the new mix. PR-AUC goes up, from about 0.09 to 0.18, because the drifted orders are late twice as often, which makes late orders easier to find, not because the model got better.
+
+![Grafana after 500 drifted orders: drift about 48%, recall down to 22%](docs/images/drift_demo_after_drift.jpg)
+
+**3. The alert fires.** "Drift share above threshold" turns red under Alerting > Alert rules. The error-rate alert stays green: the API answered every request.
+
+![Grafana alert rules: the drift alert firing, the error-rate alert normal](docs/images/drift_demo_alert_firing.jpg)
+
+**4. Retraining starts on its own.** The monitoring flow requested the `training-flow/retrain` deployment, and Prefect shows the retrain with the monitoring run as its parent. It loaded the 995 labelled live orders, trained and compared the candidates, and finished in 1 minute 11 seconds.
+
+![Prefect: the retrain run started by the monitoring flow, completed](docs/images/drift_demo_retrain.jpg)
 
 ## 10. CI/CD
 
