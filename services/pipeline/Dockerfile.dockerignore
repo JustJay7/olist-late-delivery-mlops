@@ -1,0 +1,9 @@
+# The build context is the whole repo: send only what the image copies (keeps .venv,
+# .env and local MLflow files out of the image and makes builds fast).
+*
+!services/pipeline/requirements.txt
+!src/
+!flows/
+!data/raw/
+!data/reference/
+**/__pycache__

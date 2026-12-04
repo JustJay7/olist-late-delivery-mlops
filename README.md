@@ -157,7 +157,7 @@ Both groups come from the same months. Normal traffic shouldn't show drift, so o
 3. **Split:** orders bought before 1 Apr 2018 are the training set. Later orders are kept as serving traffic and are never trained on.
 4. **Evaluate:** the 4 candidates from 674 are scored with the same 5-fold time-series CV. Each one is logged as its own MLflow run with its parameters and the mean and standard deviation of `cv_pr_auc`, `cv_lift` and `cv_recall_top10`.
 5. **Select:** the 674 champion rule. Every model must beat the B1 baseline, and a more complex model replaces logistic regression only if it is better on at least 4 of the 5 folds and its mean gain is larger than one standard error.
-6. **Register:** the winner is refit without the last 2,000 training orders (their outcomes were not yet known on 1 Apr), logged with its `flag_threshold` (the score above which an order is in the riskiest 10%), registered as `olist-late-delivery` and given the alias `champion`. On a later run the alias only moves if the new model passes the same rule against the current champion.
+6. **Register:** the winner is refit without the last 2,000 training orders (their outcomes were not yet known on 1 Apr), logged with its `flag_threshold` (the score above which an order is in the riskiest 10%), registered as `olist-late-delivery` and given the alias `champion`. On a later run a different model type takes the alias only if it passes the same rule against the current champion, and a retrain of the champion's own model only if it scores at least as well as the champion on orders neither has trained on (see Pipeline container and retraining below).
 
 **Results** (5-fold time-series CV, mean over folds):
 
@@ -170,7 +170,7 @@ Both groups come from the same months. Normal traffic shouldn't show drift, so o
 
 Logistic regression is the champion. Both tree models beat it on only 1 of the 5 folds, so the rule keeps the simpler and more stable model. The numbers match INSY 674 exactly, which confirms that moving the notebooks into a pipeline changed nothing.
 
-To run it: start MLflow and Prefect (section 3), then `python flows/training_flow.py`.
+To run it on a laptop: start MLflow and Prefect (section 3), then `python -m flows.training_flow`.
 
 ![MLflow: the 4 candidate runs sorted by CV PR-AUC](docs/images/mlflow_runs.png)
 
@@ -178,7 +178,42 @@ To run it: start MLflow and Prefect (section 3), then `python flows/training_flo
 
 ![Prefect: the training flow run and its 9 tasks](docs/images/prefect_flow.png)
 
-> Next in this section: the 30-trial Hyperopt sweep, recall in the top 10% for each Brazilian region (fairness) and the permutation importance plot.
+### Pipeline container and retraining
+
+In the full stack the `pipeline` container runs `flows/serve.py`. It waits for MLflow and Prefect, trains once if no `olist-late-delivery@champion` exists, then serves two Prefect deployments: `training-flow/retrain` (started by the monitoring flow when drift crosses the threshold) and `monitoring-flow/monitor` (every 2 minutes). A retrain reads every live order that already has its true outcome (the latest prediction joined with `labels` in Postgres), adds those orders to the training data and removes them from the holdout, so no order is both trained on and scored. Each registered version is tagged with its candidate. A retrain of the champion's own model is compared with the champion on orders neither has trained on: the newest 30% of the live orders that arrived after the champion was registered, held out of the new fit, or the Apr to Jul 2018 holdout when fewer than 300 such orders exist. It takes the alias only if its PR-AUC there is at least the champion's (both scores are logged on the run as `promotion_check_*`), and the API picks up a new champion within 60 seconds. A different model type still has to pass the 674 rule against the champion. Only one retrain runs at a time, so a second drift trigger during a retrain is cancelled.
+
+### Hyperopt sweep (AutoML)
+
+A 30-trial Hyperopt sweep (TPE) searches the logistic regression's penalty strength `C` (0.001 to 10, log scale) and the rare-category cut-off (5 to 200 orders), with the same 5-fold time-series CV. Each trial is a nested MLflow run under `hyperopt_logistic_regression`.
+
+| Setting | CV PR-AUC | Lift | Recall in top 10% |
+|---|---|---|---|
+| Best trial (C = 0.045, cut-off 100) | 0.169 | 1.91 | 21.7% |
+| 674 setting, the champion (C = 0.157, cut-off 20) | 0.168 | **1.98** | **23.7%** |
+
+The best trial gains 0.001 in PR-AUC, far inside the fold-to-fold spread (standard deviation 0.12), and it loses on lift and on recall in the top 10%, the metric ops actually work with. So the champion keeps the 674 setting: the sweep confirms last course's tuning instead of replacing it. Drift-triggered retrains skip the sweep so a new champion is live within minutes.
+
+![MLflow: the Hyperopt parent run with its 30 nested trials](docs/images/mlflow_hyperopt.png)
+
+### Fairness: late orders caught in each region
+
+The champion flags an order when its score is above `flag_threshold`, the score of the riskiest 10% of training orders. On the Apr to Jul 2018 holdout (21,333 orders), the share of each region's late orders that get flagged is:
+
+| Region | Orders | Late orders | Share of orders flagged | Late orders caught |
+|---|---|---|---|---|
+| North | 271 | 32 | 13.3% | 28.1% |
+| Northeast | 1,767 | 233 | 43.1% | 64.4% |
+| Center-West | 1,196 | 46 | 13.0% | 41.3% |
+| Southeast | 15,258 | 490 | 7.6% | 29.2% |
+| South | 2,841 | 75 | 7.2% | 13.3% |
+
+Recall is uneven. The Northeast gets the most attention because its orders really are late more often (13.2% against 3.2% in the Southeast), but a late order in the South is caught only 13% of the time. With one fixed top-10% budget, most checks go to the Northeast. A budget per region would even this out at some cost in overall PR-AUC. We report the gap so the ops team can choose, and the per-region numbers are logged with every champion (`fairness_by_region.json` and the `holdout_recall_top10_<region>` metrics in MLflow).
+
+### Permutation importance (explainability)
+
+Shuffling one input at a time on the holdout and measuring the drop in PR-AUC shows what the champion relies on: the promised delivery window (0.063), the seller-to-customer distance (0.046), the customer's state (0.029), the freight paid (0.024) and whether the seller is in the customer's state (0.019). Product details (category, volume, weight) and the time of purchase add almost nothing. The model has learned that long trips across states with a tight promise arrive late, which matches how the ops team thinks about delays. The plot is logged with every champion as `permutation_importance.png`.
+
+![Permutation importance of the champion on the Apr to Jul 2018 holdout](docs/images/permutation_importance.png)
 
 ## 7. Model API
 
@@ -380,15 +415,92 @@ The API was tested at three levels:
 
 ## 8. Frontend
 
-> TODO (Peace): what the form asks for, a screenshot of a prediction and of a validation error.
+A Flask page at http://localhost:8080 where someone on the operations team scores one order and gets the answer in plain words. It runs in its own container and calls the model API; it never loads the model itself.
+
+**What the form asks for.** One single-item order, in three groups:
+
+| Group | Fields |
+| --- | --- |
+| Route | Customer zip prefix and state, seller zip prefix and state |
+| Item | Product category, price and freight (R$), weight (g), length, width and height (cm) |
+| Promise | Promised delivery, in days |
+
+The form opens filled in with a typical order from the training data (a Rio de Janeiro customer buying from a seller in Campinas), so it can be scored straight away. Prices accept a decimal comma, as Brazilian users type them.
+
+**How an order becomes a prediction.**
+
+1. `services/frontend/order.py` reads the form and passes it to `features.single_item_order()` (section 5). It lives with the training features and reads the same `schema.py` as training and the API, so the frontend has no feature code of its own to drift out of step. The order is timed now, in Brazil time like the training data. The approval lag is the typical 0.3 hours from training, and a zip prefix that isn't in the location table leaves the distance empty for the model to impute.
+2. `single_item_order()` checks the inputs with `validate()`, the same rules as the API. A bad value is shown on the field the user typed and never reaches the API.
+3. `services/frontend/app.py` posts the 19 inputs to `POST /predict`, tagged `source=frontend` so the monitoring can tell users from the simulator.
+4. The result page gives the risk and whether the order is in the riskiest 10%, which is what the operations team acts on. A probability like 17% sounds low, but only 7% of the 85,371 orders arrived late, so 17% is more than twice the usual risk.
+
+![Frontend: an order scored by champion version 1, likely late and in the riskiest 10%](docs/images/frontend_prediction.png)
+
+**When something goes wrong,** the page says what happened instead of failing:
+
+| Situation | What the user sees |
+| --- | --- |
+| A value is not a number, missing or out of range | The message on that field, highlighted in red; nothing is sent to the API |
+| The API rejects an input (422) | Which form field it came from and why |
+| The API is running but no model is loaded yet (503) | That the first training run takes a few minutes |
+| The API can't be reached | That the API is down, and to try again in a minute |
+
+![Frontend: 400 promised days rejected on the field before reaching the API](docs/images/frontend_validation_error.png)
+
+Tests: `test_frontend_order.py` and `test_frontend_app.py` (section 11).
 
 ## 9. Monitoring and drift
 
 > TODO (Jingyu): training-serving skew vs drift, Evidently's tests at our window size, the measured drift shares and the threshold.
 >
-> TODO (Hasan): the drift scenario and how to reproduce it.
->
-> TODO (Peace): dashboard screenshots under normal traffic and after drift, the alert firing, and the retrain run in Prefect.
+### The drift scenario
+
+The simulator replays a random sample of the 16,333 Apr-Jul 2018 orders that are neither in training nor in the drift baseline. Each order goes to `/predict` with its real `order_id`, and its true outcome goes to the `labels` table. A random sample rather than the first orders in time matters here: replaying only April would look like drift even without `--drift`.
+
+With `--drift`, the orders describe a holiday surge handled by a new long-haul carrier. Seven of the 19 inputs move, a share of 0.37, which is above the 0.25 `DRIFT_THRESHOLD`. The other 12 inputs and the true labels stay as they were, and every drifted value stays inside the ranges in `schema.py`, so the API accepts all of them.
+
+Because the labels stay as they were, a drifted order keeps its real 2018 outcome even when its new inputs look riskier. The drift changes how the inputs relate to lateness, not only their distribution, so a retrain on this traffic may score worse than the current champion. The promotion check in the training flow then keeps the champion, which is the safe outcome: the demo shows drift being detected and a retrain being run, not a guaranteed better model.
+
+| Input | Change |
+| --- | --- |
+| `promised_days_from_approval` | 40% shorter: Olist promises faster delivery |
+| `approval_lag_hours` | 36 hours longer: payment approval backs up |
+| `total_freight`, `freight_to_price_ratio` | doubled, at the same prices |
+| `mean_distance_km`, `max_distance_km` | 60% longer: sellers are further away |
+| `same_state_item_share` | 0: every item ships from another state |
+
+To reproduce it, with the stack running (section 3), send 500 normal orders (about 50 seconds), then 500 drifted ones:
+
+```bash
+docker compose run --rm simulator
+docker compose run --rm simulator --drift
+```
+
+`docker compose run --rm simulator --help` lists the other options: `-n`, `--rate`, `--seed`, `--no-labels` and `--api-url`.
+
+Pass `--seed 42` (any number) to send exactly the same orders again. The simulator also runs from a laptop with `python -m simulator.simulate`, against `http://localhost:8000` by default.
+
+### Dashboard and alerts
+
+Grafana at http://localhost:3000 (user `admin`, password `GF_SECURITY_ADMIN_PASSWORD` from `.env`) opens on the "Olist late delivery: API and model" dashboard. Everything in it is code in `monitoring/grafana/`: the two datasources, the dashboard JSON and the alert rules are loaded when the container starts, so a fresh clone shows the same dashboard with no clicking. The dashboard can't be edited in the UI; change the JSON and restart Grafana, so the repo stays the only copy.
+
+| Panel | Source | What it shows |
+| --- | --- | --- |
+| Request rate | Prometheus | Requests per second to `/predict`, split into 2xx, 4xx (bad input) and 5xx (failed) |
+| p95 latency | Prometheus | 95% of predictions are answered faster than this |
+| Error rate | Prometheus | Share of `/predict` requests that failed with a 5xx, with the 5% alert line |
+| Drift | Postgres `drift_metrics` | Share of the 19 inputs that drifted in each monitoring run, with the 0.25 threshold line |
+| PR-AUC | Postgres `performance_metrics` | PR-AUC on live orders whose delivery outcome is now known |
+| Recall in the riskiest 10% | Postgres `performance_metrics` | Share of the late orders the model put in its riskiest 10% |
+
+Two alerts, each firing after its condition has held for 2 minutes:
+
+- **Drift share above threshold:** the latest monitoring run found more than 25% of the inputs drifted. This is the same threshold that starts a retrain (`DRIFT_THRESHOLD` in `.env`). Grafana doesn't read environment variables in alert files, so the alert writes 0.25 directly, with a comment to keep the two equal.
+- **API error rate above 5%:** more than 5% of `/predict` requests failed with a 5xx. A 503 counts: it means no model is loaded, so users get no prediction. Bad input (4xx) doesn't count; that's the user's mistake, not an outage.
+
+The alerts show as Firing under Alerting > Alert rules. No contact point is set up, so they aren't sent anywhere; on a real team they would go to Slack or email.
+
+> TODO (Peace, after the drift demo in #15): dashboard under normal traffic and after drift, the drift alert firing, and the retrain run in Prefect.
 
 ## 10. CI/CD
 
@@ -408,6 +520,8 @@ The API was tested at three levels:
 - `test_api.py`: checks the health and prediction endpoints, shared input validation, generated order IDs, Prometheus metrics, prediction logging arguments, and HTTP 503 responses when the model or database is unavailable.
 - `test_model_serving.py`: trains and serves a real model using the committed 500-order sample, checks probability bounds and the relationship between promised delivery windows and predicted risk, and verifies standalone operation without PostgreSQL.
 - `test_database.py`: checks parameterized SQL insertion, JSON feature adaptation, transaction context handling, exception propagation and database connection cleanup on success and failure.
+- `test_frontend_order.py`: the form gives exactly the 19 inputs the API accepts, as plain JSON with no NaN, in Brazil time and with the training approval lag; a bad or out-of-range value is reported on the form field the user typed.
+- `test_frontend_app.py`: the result page says "Likely late" or "Probably on time" with the risk; a bad value never reaches the API; an API 422, a 503 with no model and an unreachable API each show a clear message instead of an error page.
 
 ## 12. How we worked
 

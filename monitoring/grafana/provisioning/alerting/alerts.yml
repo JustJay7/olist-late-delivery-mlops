@@ -1,0 +1,75 @@
+# The two alerts from the playbook, loaded at startup. They show as Firing under
+# Alerting > Alert rules; with no contact point set up they are not sent anywhere.
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: olist-model
+    folder: Olist late delivery
+    interval: 30s
+    rules:
+      - uid: drift-share-high
+        title: Drift share above threshold
+        condition: C
+        data:
+          # The latest monitoring run, whenever it was
+          - refId: A
+            relativeTimeRange: { from: 600, to: 0 }
+            datasourceUid: postgres
+            model:
+              refId: A
+              editorMode: code
+              format: table
+              rawQuery: true
+              rawSql: SELECT share_drifted_columns FROM drift_metrics ORDER BY run_at DESC LIMIT 1
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                # Keep equal to DRIFT_THRESHOLD in .env, which the monitoring flow uses to trigger a
+                # retrain (decision 11). Grafana does not read environment variables in alert files.
+                - evaluator: { type: gt, params: [0.25] }
+        for: 2m
+        noDataState: OK # no monitoring run yet
+        execErrState: Error
+        labels: { severity: warning }
+        annotations:
+          summary: More than 25% of the input columns have drifted.
+          description: >-
+            Live orders no longer look like the training data. The monitoring flow starts a
+            retrain; check the Drift panel and the retrain run in Prefect.
+
+      - uid: api-error-rate-high
+        title: API error rate above 5%
+        condition: C
+        data:
+          # Share of /predict requests answered with a 5xx, including 503 when no model is loaded
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              instant: true
+              expr: >-
+                sum(rate(http_requests_total{handler="/predict",status="5xx"}[1m]))
+                / sum(rate(http_requests_total{handler="/predict"}[1m]))
+          - refId: C
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [0.05] }
+        for: 2m
+        noDataState: OK # no traffic
+        execErrState: Error
+        labels: { severity: critical }
+        annotations:
+          summary: More than 5% of prediction requests are failing.
+          description: >-
+            Check the Error rate panel and the api container's logs. A 503 means no champion
+            model is loaded.

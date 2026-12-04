@@ -1,0 +1,27 @@
+# Grafana reads these at startup, so the stack needs no clicking in the UI.
+# ${VAR} values come from the grafana service's environment in docker-compose.yml.
+apiVersion: 1
+
+datasources:
+  # API traffic: request rate, latency and errors scraped from the API's /metrics
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    jsonData:
+      timeInterval: 5s # matches the scrape interval in prometheus.yml
+
+  # Model health: the drift_metrics and performance_metrics tables from db/init.sql
+  - name: Postgres
+    uid: postgres
+    type: grafana-postgresql-datasource
+    url: postgres:5432
+    user: ${POSTGRES_USER}
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1600
+    secureJsonData:
+      password: ${POSTGRES_PASSWORD}
