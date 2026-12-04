@@ -53,10 +53,11 @@ def champion_exists() -> bool:
 def build_deployments() -> list:
     """The retrain deployment always; the monitor deployment once Jingyu's flow is in the image."""
     # One retrain at a time: while one is training, a second drift alert is cancelled instead
-    # of starting a parallel retrain that would race the first one for the alias.
+    # of starting a parallel retrain that would race the first one for the alias. A retrain also
+    # skips the Hyperopt sweep, so the new champion is live within minutes.
     retrain = training_flow.to_deployment(
         name="retrain",
-        parameters={"use_labels": True},
+        parameters={"use_labels": True, "hyperopt_trials": 0},
         concurrency_limit=ConcurrencyLimitConfig(
             limit=1, collision_strategy=ConcurrencyLimitStrategy.CANCEL_NEW
         ),
