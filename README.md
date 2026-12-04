@@ -187,7 +187,7 @@ To run it on a laptop: start MLflow and Prefect (section 3), then `python -m flo
 
 ![MLflow registry: olist-late-delivery version 1 with alias champion](docs/images/mlflow_registry.png)
 
-![Prefect: the training flow run and its 9 tasks](docs/images/prefect_flow.png)
+![Prefect: the training flow run and its 10 tasks, including the Hyperopt sweep](docs/images/prefect_flow.png)
 
 ### Pipeline container and retraining
 
