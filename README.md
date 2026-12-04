@@ -628,9 +628,9 @@ Each person owned one part of the system and reviewed other people's pull reques
 | Member | GitHub | What they built | Main PRs |
 | --- | --- | --- | --- |
 | Jay Malhotra | @JustJay7 | Repository setup, CI workflow and branch protection, the Docker Compose stack (Postgres, MLflow, Prefect), CD publishing the images to GHCR, the integration test, the CI/CD section | #25, #37, #42, #48, #50 |
-| Mia Makarov | @MiaMakarov | Data layer: the 19-input schema and preprocessing, the ported 674 data and evaluation modules, `build_orders()` ingestion, the serving baseline split, `validate()` and `single_item_order()`, the data section | #17 to #21, #28, #29, #36 |
+| Mia Scalabrin | @MiaMakarov | Data layer: the 19-input schema and preprocessing, the ported 674 data and evaluation modules, `build_orders()` ingestion, the serving baseline split, `validate()` and `single_item_order()`, the data section | #17 to #21, #28, #29, #36 |
 | Tasnim Hassan | @tasnimrh | Training: the Prefect training flow with 4 candidates in MLflow and the champion in the registry, the pipeline container that trains the first model and serves the retrain and monitor deployments, retraining on labelled live orders with a promotion check, the Hyperopt sweep, fairness by region and permutation importance, the training section | #22, #23, #38, #39 |
-| Fidan Shiraliyeva | @shiraliyeva | Model API: FastAPI with input validation, loading and refreshing the champion, Prometheus metrics and prediction logging to Postgres, the API section | #24, #26, #41 |
+| Fidan Shiraliyeva | @shiraliyeva (commits as @fshrlyva) | Model API: FastAPI with input validation, loading and refreshing the champion, Prometheus metrics and prediction logging to Postgres, the API section | #24, #26, #41 |
 | Jingyu Wu | @Jing-yu-Wu | Monitoring: the Postgres schema for predictions, labels and metrics, and the monitoring flow that computes Evidently drift and performance, stores them and triggers the retrain | #27, #34 |
 | Hasan Malik | @Hasan8036 | Traffic simulator with the drift switch and true labels, the problem section | #33, #40 |
 | Peace Isaac | @LoluPH | Frontend: the Flask form and result pages and their container; Grafana datasources, dashboard and alert rules as code; the frontend and Grafana sections | #30, #31, #35, #43 to #47 |
