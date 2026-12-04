@@ -198,6 +198,8 @@ The simulator replays a random sample of the 16,333 Apr-Jul 2018 orders that are
 
 With `--drift`, the orders describe a holiday surge handled by a new long-haul carrier. Seven of the 19 inputs move, a share of 0.37, which is above the 0.25 `DRIFT_THRESHOLD`. The other 12 inputs and the true labels stay as they were, and every drifted value stays inside the ranges in `schema.py`, so the API accepts all of them.
 
+Because the labels stay as they were, a drifted order keeps its real 2018 outcome even when its new inputs look riskier. The drift changes how the inputs relate to lateness, not only their distribution, so a retrain on this traffic may score worse than the current champion. The promotion check in the training flow then keeps the champion, which is the safe outcome: the demo shows drift being detected and a retrain being run, not a guaranteed better model.
+
 | Input | Change |
 | --- | --- |
 | `promised_days_from_approval` | 40% shorter: Olist promises faster delivery |
