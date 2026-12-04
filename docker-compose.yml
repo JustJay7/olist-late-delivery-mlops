@@ -71,6 +71,53 @@ services:
       timeout: 5s
       retries: 30
 
+  pipeline:
+    # Trains once if no champion exists, then serves training-flow/retrain and
+    # monitoring-flow/monitor (decision 8). Built from the repo root: it needs src/ and data/.
+    build:
+      context: .
+      dockerfile: services/pipeline/Dockerfile
+    env_file: .env
+    environment:
+      POSTGRES_HOST: postgres
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      prefect:
+        condition: service_healthy
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+      dockerfile: services/api/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      MLFLOW_TRACKING_URI: ${MLFLOW_TRACKING_URI}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheusdata:/prometheus
+    depends_on:
+      - api
+
   # Replays unseen 2018 orders to the API as live traffic and writes their true labels to
   # Postgres. Not started by `up`; the profile keeps it out until you run it:
   #   docker compose run --rm simulator           500 normal orders
@@ -87,12 +134,15 @@ services:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
-    # The simulator also waits for the API itself, because on the first start the API
-    # answers only after the pipeline has trained a model.
+    # The simulator also waits for the API's /health itself, because on the first start the
+    # API answers only after the pipeline has trained a model.
     depends_on:
       postgres:
         condition: service_healthy
+      api:
+        condition: service_started
 
 volumes:
   pgdata:
   mlartifacts:
+  prometheusdata:
