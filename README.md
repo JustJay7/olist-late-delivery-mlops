@@ -63,7 +63,7 @@ cp .env.example .env
 docker compose up --build
 ```
 
-On the first start the pipeline trains and registers a model before the API can answer, which takes a few minutes. Then:
+On the first start the pipeline trains and registers a model before the API can answer, which takes about 6 to 8 minutes on a laptop (it runs the full training flow, including the Hyperopt sweep). Until then the API answers 503, and the simulator waits for it. Then:
 
 | What | Where |
 | --- | --- |
@@ -82,6 +82,8 @@ docker compose run --rm simulator --drift
 ```
 
 Stop everything with `docker compose down`, or `docker compose down -v` to also delete the stored data and models.
+
+If you ran an earlier version of the stack, start with `docker compose down -v`. Postgres only creates the tables in `db/init.sql` on an empty volume, so an old volume leaves the API without a `predictions` table.
 
 ## 4. Tools
 
@@ -606,7 +608,7 @@ The images are public and listed under the repo's Packages, for example `docker 
 
 ## 11. Tests
 
-> TODO (everyone): one line per test file: what it checks and why it matters.
+Unit tests (`tests/unit`, run by the `unit-tests` job on every push):
 
 - `test_data.py`: the late definition and population rules, and that the raw data gives exactly 85,371 orders and the 64,038 / 21,333 split.
 - `test_ingest.py`: `build_orders()` rebuilds the 674 dataset (85,371 orders, 5,986 late) in time order, and the distance formula is right.
@@ -624,6 +626,12 @@ The images are public and listed under the repo's Packages, for example `docker 
 - `test_frontend_order.py`: the form gives exactly the 19 inputs the API accepts, as plain JSON with no NaN, in Brazil time and with the training approval lag; a bad or out-of-range value is reported on the form field the user typed.
 - `test_frontend_app.py`: the result page says "Likely late" or "Probably on time" with the risk; a bad value never reaches the API; an API 422, a 503 with no model and an unreachable API each show a clear message instead of an error page.
 - `test_simulator.py`: every replay order, drifted or not, passes the API's validation; `--drift` sends real orders unchanged with their true labels, shifts the mix towards north-eastern customers, long routes and May, and crosses the drift threshold while normal traffic does not; labels are written only for orders the API accepted, and `--no-labels` never touches the database.
+- `test_monitoring.py`: the serving baseline loads with the 19 inputs; logged predictions, empty or round-tripped through JSONB, become the same feature table with the schema's integer types; 500 normal orders show no drift and the simulator's `--drift` orders cross the 0.25 threshold; PR-AUC and recall are computed on labelled orders and skipped when there are too few labels; drift above the threshold starts the `training-flow/retrain` deployment, and the cooldown blocks a second retrain.
+- `test_smoke.py`: the shared `olist_mlops` package imports, and CI runs on Python 3.12, the version all the pins were checked on.
+
+Integration test (`tests/integration`, run by the `integration` job against the API container, see section 10):
+
+- `test_api_container.py`: `/health` answers, 20 real held-out orders each get a probability between 0 and 1, an order with an unknown state is rejected with a 422 before reaching the model, and `/metrics` counts the `/predict` requests for Prometheus. Locally these tests skip unless `INTEGRATION_API_URL` points at a running API.
 
 ## 12. How we worked
 
