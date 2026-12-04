@@ -476,10 +476,10 @@ The drift share is calculated as the number of features with detected drift divi
 | Scenario | Reference size | Current size | Drifted features | Drift share |
 |---|---:|---:|---:|---:|
 | Normal sample | 5,000 | 500 | 0/19 | 0.00% |
-| Synthetic drift injection | 5,000 | 500 | 7/19 | 36.84% |
+| Simulator `--drift` (seed 42) | 5,000 | 500 | 9/19 | 47.37% |
 | Training-serving skew | 64,038 | 5,000 | 15/19 | 78.95% |
 
-The normal and synthetic drift results were obtained through controlled local tests using a fixed random seed. End-to-end simulator results are subject to integration testing.
+The normal and simulator drift results were obtained through controlled local tests using a fixed random seed. End-to-end simulator results are subject to integration testing.
 
 The relatively high training-serving skew reflects differences between historical periods and the sensitivity of statistical tests to large sample sizes. Statistical significance does not necessarily imply material performance deterioration.
 
@@ -517,17 +517,25 @@ All ten tests passed locally.
 
 The simulator replays a random sample of the 16,333 Apr-Jul 2018 orders that are neither in training nor in the drift baseline. Each order goes to `/predict` with its real `order_id`, and its true outcome goes to the `labels` table. A random sample rather than the first orders in time matters here: replaying only April would look like drift even without `--drift`.
 
-With `--drift`, the orders describe a holiday surge handled by a new long-haul carrier. Seven of the 19 inputs move, a share of 0.37, which is above the 0.25 `DRIFT_THRESHOLD`. The other 12 inputs and the true labels stay as they were, and every drifted value stays inside the ranges in `schema.py`, so the API accepts all of them.
+With `--drift`, the simulator still sends real replay orders, but it picks them with weights, so the order mix shifts the way it did in Brazil in mid-2018. The orders themselves are not edited, so each one keeps its true outcome and the labels stay valid.
 
-Because the labels stay as they were, a drifted order keeps its real 2018 outcome even when its new inputs look riskier. The drift changes how the inputs relate to lateness, not only their distribution, so a retrain on this traffic may score worse than the current champion. The promotion check in the training flow then keeps the champion, which is the safe outcome: the demo shows drift being detected and a retrain being run, not a guaranteed better model.
+| Order type | Picked | Why |
+| --- | --- | --- |
+| Customer in a north-eastern state (AL, BA, CE, MA, PB, PE, PI, RN, SE) | 5 times as often | the region with the highest late rate (13.9%), far from most sellers |
+| Route longer than 889 km | 3 times as often | late 10.7% of the time, against 6.1% for shorter routes |
+| Bought in May 2018 | 2 times as often | the truckers' strike that month delayed deliveries |
 
-| Input | Change |
-| --- | --- |
-| `promised_days_from_approval` | 40% shorter: Olist promises faster delivery |
-| `approval_lag_hours` | 36 hours longer: payment approval backs up |
-| `total_freight`, `freight_to_price_ratio` | doubled, at the same prices |
-| `mean_distance_km`, `max_distance_km` | 60% longer: sellers are further away |
-| `same_state_item_share` | 0: every item ships from another state |
+Measured over 50 runs of 500 orders, against the 5,000-order serving baseline:
+
+| | Normal | `--drift` |
+| --- | --- | --- |
+| North-eastern customers | 8% | 49% |
+| Mean longest route | 549 km | 1,185 km |
+| May orders | 32% | 46% |
+| Late rate (true labels) | 3.8% | 8.4% |
+| Share of the 19 inputs flagged as drifted | 0.03 | 0.43 (never below 0.37) |
+
+The drifted share is always above the 0.25 `DRIFT_THRESHOLD`, so monitoring raises the alert and starts a retrain. Because the late rate really doubles, PR-AUC and recall move as well as the input distributions, and a retrain learns from orders whose outcomes are real. Normal traffic stays under the threshold in all but about 1 run in 150, which is chance with 19 tests at p < 0.05.
 
 To reproduce it, with the stack running (section 3), send 500 normal orders (about 50 seconds), then 500 drifted ones:
 
@@ -582,7 +590,7 @@ The alerts show as Firing under Alerting > Alert rules. No contact point is set 
 - `test_database.py`: checks parameterized SQL insertion, JSON feature adaptation, transaction context handling, exception propagation and database connection cleanup on success and failure.
 - `test_frontend_order.py`: the form gives exactly the 19 inputs the API accepts, as plain JSON with no NaN, in Brazil time and with the training approval lag; a bad or out-of-range value is reported on the form field the user typed.
 - `test_frontend_app.py`: the result page says "Likely late" or "Probably on time" with the risk; a bad value never reaches the API; an API 422, a 503 with no model and an unreachable API each show a clear message instead of an error page.
-- `test_simulator.py`: every replay order, drifted or not, passes the API's validation; `--drift` changes exactly the 7 named inputs and leaves the labels alone; labels are written only for orders the API accepted, and `--no-labels` never touches the database.
+- `test_simulator.py`: every replay order, drifted or not, passes the API's validation; `--drift` sends real orders unchanged with their true labels, shifts the mix towards north-eastern customers, long routes and May, and crosses the drift threshold while normal traffic does not; labels are written only for orders the API accepted, and `--no-labels` never touches the database.
 
 ## 12. How we worked
 

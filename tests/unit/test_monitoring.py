@@ -54,17 +54,11 @@ def test_normal_data_drift():
 
 def test_injected_data_drift():
     from flows.monitoring_flow import detect_data_drift
+    from simulator import simulate
 
     baseline = load_serving_baseline.fn()
-    current = baseline.sample(n=500, random_state=42).copy()
-
-    current["promised_days_from_approval"] *= 0.6
-    current["approval_lag_hours"] += 36
-    current["total_freight"] *= 2
-    current["freight_to_price_ratio"] *= 2
-    current["mean_distance_km"] *= 1.6
-    current["max_distance_km"] *= 1.6
-    current["same_state_item_share"] = 0.0
+    # The same 500 orders the simulator sends with --drift --seed 42
+    current = simulate.pick_orders(simulate.load_replay(), 500, seed=42, drift=True)
 
     share, detected = detect_data_drift.fn(baseline, current)
 

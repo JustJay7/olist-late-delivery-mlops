@@ -1,10 +1,12 @@
-"""The simulator sends valid orders, drifts only the columns it names, and labels what it sends."""
+"""The simulator sends valid orders, shifts the order mix under --drift, and labels them."""
 
+import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import chi2_contingency, ks_2samp
 
 from olist_mlops import config
-from olist_mlops.ingest import SAMPLE_DIR
+from olist_mlops.ingest import REFERENCE_DIR, SAMPLE_DIR
 from olist_mlops.schema import INPUT_COLUMNS, NULLABLE_COLUMNS, TARGET
 from services.api.schemas import OrderInput
 from simulator import simulate
@@ -27,24 +29,75 @@ def drift_threshold() -> float:
     raise AssertionError("DRIFT_THRESHOLD missing from .env.example")
 
 
-def test_drift_changes_only_the_declared_columns(sample):
-    drifted = simulate.inject_drift(sample)
-    changed = {
-        c for c in INPUT_COLUMNS if not drifted[c].equals(sample[c])
-    }  # NaN == NaN counts as equal here
-    assert changed == set(simulate.DRIFTED_COLUMNS)
-    assert drifted[TARGET].equals(sample[TARGET])  # true outcomes are never altered
-    assert drifted["order_id"].equals(sample["order_id"])
+def drifted_share(current: pd.DataFrame, reference: pd.DataFrame) -> float:
+    """Share of the 19 inputs that differ at p < 0.05: KS for numbers, chi-squared for
+    categories, which is what Evidently uses at windows of 1,000 rows or fewer."""
+    flagged = 0
+    for column in INPUT_COLUMNS:
+        cur, ref = current[column], reference[column]
+        if cur.dtype == object:
+            cur, ref = cur.fillna("missing"), ref.fillna("missing")
+            cats = sorted(set(cur) | set(ref))
+            table = np.array(
+                [cur.value_counts().reindex(cats, fill_value=0), ref.value_counts().reindex(cats)]
+            )
+            flagged += chi2_contingency(np.nan_to_num(table))[1] < 0.05
+        else:
+            flagged += ks_2samp(cur.dropna(), ref.dropna()).pvalue < 0.05
+    return flagged / len(INPUT_COLUMNS)
 
 
-def test_drift_moves_enough_columns_to_cross_the_threshold():
-    assert len(simulate.DRIFTED_COLUMNS) / len(INPUT_COLUMNS) > drift_threshold()
+def test_drift_weights_multiply_for_each_reason():
+    orders = pd.DataFrame(
+        {
+            "customer_state": ["SP", "BA", "SP", "SP", "CE"],
+            "max_distance_km": [100.0, 100.0, 1500.0, None, 2000.0],
+            "order_purchase_timestamp": pd.to_datetime(
+                ["2018-04-10", "2018-04-10", "2018-04-10", "2018-05-10", "2018-05-10"]
+            ),
+        }
+    )
+    weights = simulate.drift_weights(orders).tolist()
+    # Ordinary, north-east, long route, May with a missing distance, all three at once
+    assert weights == [1, 5, 3, 2, 5 * 3 * 2]
 
 
-def test_drift_keeps_missing_distances_missing(sample):
-    drifted = simulate.inject_drift(sample)
-    for column in ("mean_distance_km", "max_distance_km"):
-        assert drifted[column].isna().equals(sample[column].isna())
+def test_drift_sends_real_orders_unchanged(replay):
+    drifted = simulate.pick_orders(replay, 500, seed=0, drift=True)
+    assert drifted["order_id"].is_unique
+    # Every value, the true outcome included, is exactly the replay order's own
+    original = replay.loc[drifted.index, ["order_id", *INPUT_COLUMNS, TARGET]]
+    assert drifted[["order_id", *INPUT_COLUMNS, TARGET]].equals(original)
+
+
+def test_drift_shifts_the_mix_and_the_late_rate(replay):
+    normal = simulate.pick_orders(replay, 2000, seed=0)
+    drifted = simulate.pick_orders(replay, 2000, seed=0, drift=True)
+
+    def north_east(o):
+        return o["customer_state"].isin(simulate.NORTH_EAST).mean()
+
+    assert north_east(drifted) > 1.5 * north_east(normal)
+    assert drifted["max_distance_km"].mean() > normal["max_distance_km"].mean()
+    assert (drifted["order_purchase_timestamp"].dt.month == 5).mean() > (
+        normal["order_purchase_timestamp"].dt.month == 5
+    ).mean()
+    # The labels are real, so lateness rises with the data and model metrics can move too
+    assert drifted[TARGET].mean() > 1.5 * normal[TARGET].mean()
+
+
+def test_drift_crosses_the_threshold_and_normal_traffic_does_not(replay):
+    baseline = pd.read_parquet(REFERENCE_DIR / "serving_baseline.parquet")
+    threshold = drift_threshold()
+    false_alarms = missed = 0
+    for seed in range(20):
+        normal = simulate.pick_orders(replay, 500, seed=seed)
+        drifted = simulate.pick_orders(replay, 500, seed=seed, drift=True)
+        false_alarms += drifted_share(normal, baseline) > threshold
+        missed += drifted_share(drifted, baseline) <= threshold
+    assert missed == 0
+    # 19 tests at p < 0.05 means an odd normal window can cross by chance (1 in 150 measured)
+    assert false_alarms <= 1
 
 
 def test_payloads_are_plain_json_with_nulls_for_missing(sample):
@@ -61,11 +114,9 @@ def test_payloads_are_plain_json_with_nulls_for_missing(sample):
             assert (payload[column] is None) == pd.isna(row[column])
 
 
-@pytest.mark.parametrize("drift", [False, True])
-def test_every_replay_order_passes_the_api_validation(replay, drift):
-    orders = simulate.inject_drift(replay) if drift else replay
-    source = "simulator-drift" if drift else "simulator"
-    for payload in simulate.to_payloads(orders, source):
+def test_every_replay_order_passes_the_api_validation(replay):
+    # --drift only picks among these orders, so this covers drifted traffic as well
+    for payload in simulate.to_payloads(replay, "simulator"):
         OrderInput(**payload)  # raises on any value the API would answer with a 422
 
 
@@ -136,10 +187,18 @@ def test_main_posts_orders_and_labels_only_the_accepted_ones(monkeypatch, sample
     assert all(truth[order_id] == is_late for order_id, is_late in labels)
 
 
-def test_main_with_drift_sends_drifted_values(monkeypatch, sample):
-    _, posted, _ = run_main(monkeypatch, sample, ["--drift", "-n", "20", "--rate", "0"])
+def test_main_with_drift_sends_real_orders_tagged_as_drift(monkeypatch, sample):
+    _, posted, labels = run_main(monkeypatch, sample, ["--drift", "-n", "20", "--rate", "0"])
     assert {p["source"] for p in posted} == {"simulator-drift"}
-    assert all(p["same_state_item_share"] == 0.0 for p in posted)
+    rows = sample.set_index("order_id")
+    for payload in posted:
+        real = rows.loc[payload["order_id"]]
+        assert payload["promised_days_from_approval"] == pytest.approx(
+            real["promised_days_from_approval"]
+        )
+        assert payload["customer_state"] == real["customer_state"]
+    truth = dict(zip(sample["order_id"], sample[TARGET].astype(bool)))
+    assert all(truth[order_id] == is_late for order_id, is_late in labels)
 
 
 def test_main_without_labels_never_touches_the_database(monkeypatch, sample):
