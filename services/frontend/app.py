@@ -48,6 +48,21 @@ def explain_422(response) -> tuple[str, str | None]:
     return f"The API rejected {label} ({column}): {reason}.", field
 
 
+def explain_503(response) -> str:
+    """The API answers 503 when no model is loaded or when it can't log the prediction."""
+    try:
+        detail = str(response.json()["detail"])
+    except (ValueError, KeyError, TypeError):
+        detail = ""
+    if "model" in detail.lower():
+        return (
+            "The API is running but has no model loaded yet. The first training run takes a "
+            "few minutes; try again shortly."
+        )
+    reason = f" ({detail.rstrip('.')})" if detail else ""
+    return f"The API can't score orders right now{reason}. Try again in a minute."
+
+
 @app.get("/")
 def index():
     return show_form(EXAMPLE_FORM)
@@ -76,11 +91,7 @@ def predict():
         message, field = explain_422(response)
         return show_form(values, message, field, status=422)
     if response.status_code == 503:
-        message = (
-            "The API is running but has no model loaded yet. The first training run takes a "
-            "few minutes; try again shortly."
-        )
-        return show_form(values, message, status=503)
+        return show_form(values, explain_503(response), status=503)
     if response.status_code != 200:
         message = f"The API returned an unexpected error (HTTP {response.status_code})."
         return show_form(values, message, status=502)
