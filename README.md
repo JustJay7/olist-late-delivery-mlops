@@ -564,7 +564,36 @@ The alerts show as Firing under Alerting > Alert rules. No contact point is set 
 
 ## 10. CI/CD
 
-> TODO (Jay): the CI and CD workflows, branch rules, and where the images are published.
+**CI** (`.github/workflows/ci.yml`) runs on every push to any branch and on every pull request into `main`. It has three jobs:
+
+| Job | What it does |
+| --- | --- |
+| `lint` | `black --check` and `flake8`, at the versions pinned in `requirements-dev.txt` |
+| `unit-tests` | Installs the pinned requirements and the `olist_mlops` package, then runs `pytest tests/unit` |
+| `integration` | Builds the API image from `services/api/Dockerfile`, starts it as a container with the test model from `scripts/make_test_model.py`, and runs `tests/integration` against it over HTTP: `/health`, 20 real held-out orders, a bad order rejected with a 422, and the `/predict` counter in `/metrics` |
+
+A newer push to the same branch cancels the older run, so the result on a PR always matches its latest commit.
+
+**Branch rules.** `main` is protected by the `protect-main` ruleset, with an empty bypass list, so the rules apply to the repo owner too:
+
+- every change reaches `main` through a pull request, approved by at least one teammate
+- a new push to a PR dismisses its earlier approvals, so what gets merged is what was reviewed
+- `lint`, `unit-tests` and `integration` must all pass
+- merges use merge commits only, so each PR's commits stay in the history under their author
+- force pushes and deleting `main` are blocked
+
+`.github/CODEOWNERS` asks the owner of each folder to review any PR that touches it, and every PR fills in the template in `.github/pull_request_template.md` (what changed, how it was tested, which issue it closes).
+
+**CD** (`.github/workflows/cd.yml`) runs on every merge into `main`. It builds the four service images and pushes them to GitHub Container Registry, tagged with the commit SHA and with `latest`:
+
+| Image | Built from |
+| --- | --- |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/api` | `services/api/Dockerfile` |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/frontend` | `services/frontend/Dockerfile` |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/pipeline` | `services/pipeline/Dockerfile` |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/simulator` | `simulator/Dockerfile` |
+
+The images are public and listed under the repo's Packages, for example `docker pull ghcr.io/justjay7/olist-late-delivery-mlops/api:latest`. CD logs in with the workflow's own `GITHUB_TOKEN`, so no registry password is stored anywhere. Postgres, Prometheus and Grafana run from their official images, and MLflow and Prefect from two small Dockerfiles that compose builds locally.
 
 ## 11. Tests
 
