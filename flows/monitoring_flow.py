@@ -5,7 +5,8 @@ import os
 import pandas as pd
 import psycopg2
 from dotenv import load_dotenv
-from evidently import DataDefinition, Dataset, Report
+from evidently import BinaryClassification, DataDefinition, Dataset, Report
+from evidently.metrics import RocAuc
 from evidently.presets import DataDriftPreset
 from prefect import flow, task, get_run_logger
 from prefect.deployments import run_deployment
@@ -148,9 +149,36 @@ def detect_data_drift(baseline, current):
     raise RuntimeError("DriftedColumnsCount was not found in the report.")
 
 
+def evidently_roc_auc(labelled: pd.DataFrame) -> float:
+    """ROC AUC of the logged probabilities against the true labels, computed by Evidently."""
+    data = pd.DataFrame(
+        {
+            "is_late": labelled["is_late"].astype(int).to_numpy(),
+            "late_probability": labelled["late_probability"].astype(float).to_numpy(),
+        }
+    )
+    definition = DataDefinition(
+        classification=[
+            BinaryClassification(
+                target="is_late", prediction_probas="late_probability", pos_label=1
+            )
+        ]
+    )
+    snapshot = Report([RocAuc()]).run(Dataset.from_pandas(data, data_definition=definition), None)
+    for metric in snapshot.dict()["metrics"]:
+        if metric["metric_name"].startswith("RocAuc"):
+            return float(metric["value"])
+    raise RuntimeError("RocAuc was not found in the report.")
+
+
 @task
 def calculate_performance(predictions):
-    """Calculate performance metrics when sufficient labels exist."""
+    """Model performance on the labelled predictions, once there are enough of them.
+
+    Evidently computes ROC AUC. PR-AUC and recall in the riskiest 10% are the project's own
+    metrics (section 1 of the README) and use the same functions as training, so live numbers
+    are comparable with the cross-validation results.
+    """
     labelled = predictions.dropna(subset=["is_late", "late_probability"]).copy()
 
     n_labelled = len(labelled)
@@ -166,13 +194,15 @@ def calculate_performance(predictions):
     y_true = labelled["is_late"].astype(int).to_numpy()
     y_score = labelled["late_probability"].astype(float).to_numpy()
 
-    if y_true.sum() == 0:
-        return n_labelled, None, None
+    # With only one class there is nothing to rank, so none of the three metrics exists.
+    if y_true.sum() == 0 or y_true.sum() == len(y_true):
+        return n_labelled, None, None, None
 
     pr_auc = float(average_precision_score(y_true, y_score))
     recall_top10 = recall_at_budget(y_true, y_score)
+    roc_auc = evidently_roc_auc(labelled)
 
-    return n_labelled, pr_auc, recall_top10
+    return n_labelled, pr_auc, recall_top10, roc_auc
 
 
 @task
@@ -207,15 +237,16 @@ def save_drift_metrics(n_rows, share, dataset_drift):
 
 
 @task
-def save_performance_metrics(n_labelled, pr_auc, recall_top10):
+def save_performance_metrics(n_labelled, pr_auc, recall_top10, roc_auc):
     """Store live model performance metrics."""
     query = """
         INSERT INTO performance_metrics (
             n_labelled,
             pr_auc,
-            recall_top10
+            recall_top10,
+            roc_auc
         )
-        VALUES (%s, %s, %s)
+        VALUES (%s, %s, %s, %s)
     """
 
     conn = get_db_connection()
@@ -225,7 +256,7 @@ def save_performance_metrics(n_labelled, pr_auc, recall_top10):
             with conn.cursor() as cursor:
                 cursor.execute(
                     query,
-                    (n_labelled, pr_auc, recall_top10),
+                    (n_labelled, pr_auc, recall_top10, roc_auc),
                 )
 
     finally:
@@ -234,14 +265,20 @@ def save_performance_metrics(n_labelled, pr_auc, recall_top10):
 
 @task
 def retraining_allowed():
-    """Check whether the retraining cooldown has elapsed."""
+    """Allow a retrain only after the cooldown, and only if new predictions came in since the
+    last one. Without new traffic the window is the one the last retrain already reacted to, so
+    a drift that persists would otherwise start a new retrain every cooldown.
+    """
     query = """
-        SELECT EXISTS (
-            SELECT 1
-            FROM drift_metrics
-            WHERE retrain_triggered = TRUE
-              AND run_at >= NOW() - (%s * INTERVAL '1 minute')
-        )
+        SELECT
+            EXISTS (
+                SELECT 1
+                FROM drift_metrics
+                WHERE retrain_triggered = TRUE
+                  AND run_at >= NOW() - (%s * INTERVAL '1 minute')
+            ),
+            (SELECT MAX(run_at) FROM drift_metrics WHERE retrain_triggered = TRUE),
+            (SELECT MAX(created_at) FROM predictions)
     """
 
     conn = get_db_connection()
@@ -249,9 +286,13 @@ def retraining_allowed():
     try:
         with conn.cursor() as cursor:
             cursor.execute(query, (COOLDOWN_MINUTES,))
-            recent_retrain = cursor.fetchone()[0]
+            in_cooldown, last_retrain, newest_prediction = cursor.fetchone()
 
-        return not recent_retrain
+        if in_cooldown:
+            return False
+        if last_retrain is None:
+            return True
+        return newest_prediction is not None and newest_prediction > last_retrain
 
     finally:
         conn.close()
@@ -302,19 +343,21 @@ def monitoring_flow():
     performance = calculate_performance(predictions)
 
     if performance is not None:
-        n_labelled, pr_auc, recall_top10 = performance
+        n_labelled, pr_auc, recall_top10, roc_auc = performance
 
         save_performance_metrics(
             n_labelled,
             pr_auc,
             recall_top10,
+            roc_auc,
         )
 
         logger.info(
-            "Performance: n_labelled=%s, PR-AUC=%s, Recall Top 10%%=%s",
+            "Performance: n_labelled=%s, PR-AUC=%s, Recall Top 10%%=%s, ROC AUC=%s",
             n_labelled,
             pr_auc,
             recall_top10,
+            roc_auc,
         )
     else:
         logger.info("Not enough labelled predictions for performance metrics.")
@@ -346,7 +389,9 @@ def monitoring_flow():
             trigger_retraining(metric_id)
             logger.warning("Data drift detected. Retraining requested.")
         else:
-            logger.info("Data drift detected, but retraining is in cooldown.")
+            logger.info(
+                "Data drift detected, but retraining waits for the cooldown or for new traffic."
+            )
     else:
         logger.info("No dataset drift detected.")
 

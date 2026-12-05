@@ -95,7 +95,7 @@ If you ran an earlier version of the stack, start with `docker compose down -v`.
 | FastAPI | Serves the champion model at `/predict`, in its own container |
 | Flask | The web form users fill in, in its own container, calling the API |
 | Simulator (Python script) | Replays unseen 2018 orders as live traffic, with a switch that injects drift |
-| Evidently | Measures data drift and model performance from logged predictions |
+| Evidently | Measures data drift on the 19 inputs and the model's ROC AUC from logged predictions and their labels |
 | PostgreSQL | Stores predictions, true labels, Evidently metrics and MLflow's run records |
 | Prometheus | Collects the API's request count, latency and errors from `/metrics` |
 | Grafana | Dashboards and alerts over Prometheus and Postgres, saved as code |
@@ -494,7 +494,10 @@ python -m scripts.training_serving_skew
 
 ### Model performance monitoring
 
-Recent predictions are joined with their available ground-truth labels using `order_id`. When at least 200 labelled predictions are available, the monitoring flow calculates: PR-AUC (Average Precision).And Recall at the top 10% risk budget, using the shared evaluation function.
+Recent predictions are joined with their true labels on `order_id`. Once at least 200 of them have a label, the monitoring flow computes three metrics:
+
+- **ROC AUC**, calculated by Evidently (`RocAuc`) from the logged probabilities and the labels
+- **PR-AUC** and **recall in the riskiest 10%**, the project's own metrics from section 1, calculated with the same functions as training so the live numbers compare directly with the cross-validation results
 
 Performance metrics are stored in `performance_metrics`, while feature drift results are stored in `drift_metrics`. Both tables provide data to the Grafana dashboard.
 
@@ -502,20 +505,20 @@ Performance metrics are stored in `performance_metrics`, while feature drift res
 
 The pipeline is configured to execute `monitoring_flow` every two minutes through Prefect. When the detected drift share reaches or exceeds `DRIFT_THRESHOLD` (default 0.25), the monitoring flow requests the `training-flow/retrain` deployment.
 
-A 15-minute cooldown prevents frequent retraining requests. The training pipeline also limits concurrent retraining runs and applies its model promotion criteria before replacing the champion model.
+A retrain is requested only when the 15-minute cooldown has passed and new predictions have arrived since the last retrain. Without new traffic the monitoring window is the same one the last retrain already reacted to, so a drift that persists would otherwise start a new retrain, and register a new model version, every 15 minutes. The training pipeline also limits concurrent retraining runs and applies its model promotion criteria before replacing the champion model.
 
 The retraining interface and cooldown logic have been tested locally using mocked deployment calls.
 
 ### Validation
 
-Ten monitoring unit tests cover reference data loading, feature conversion, empty predictions, normal and injected drift, performance metrics, insufficient labels, retraining calls, and cooldown decisions.
+Eleven monitoring unit tests cover reference data loading, feature conversion, empty predictions, normal and injected drift, performance metrics (including Evidently's ROC AUC against scikit-learn), insufficient labels, retraining calls, and the cooldown and new-traffic rule.
 
 ```bash
 python -m pytest tests/unit/test_monitoring.py -v
 ```
 
-All ten tests passed locally.
->
+All eleven tests pass in CI.
+
 ### The drift scenario
 
 The simulator replays a random sample of the 16,333 Apr-Jul 2018 orders that are neither in training nor in the drift baseline. Each order goes to `/predict` with its real `order_id`, and its true outcome goes to the `labels` table. A random sample rather than the first orders in time matters here: replaying only April would look like drift even without `--drift`.
@@ -646,7 +649,7 @@ Unit tests (`tests/unit`, run by the `unit-tests` job on every push):
 - `test_frontend_order.py`: the form gives exactly the 19 inputs the API accepts, as plain JSON with no NaN, in Brazil time and with the training approval lag; a bad or out-of-range value is reported on the form field the user typed.
 - `test_frontend_app.py`: the result page says "Likely late" or "Probably on time" with the risk; a bad value never reaches the API; an API 422, a 503 with no model and an unreachable API each show a clear message instead of an error page.
 - `test_simulator.py`: every replay order, drifted or not, passes the API's validation; `--drift` sends real orders unchanged with their true labels, shifts the mix towards north-eastern customers, long routes and May, and crosses the drift threshold while normal traffic does not; labels are written only for orders the API accepted, and `--no-labels` never touches the database.
-- `test_monitoring.py`: the serving baseline loads with the 19 inputs; logged predictions, empty or round-tripped through JSONB, become the same feature table with the schema's integer types; 500 normal orders show no drift and the simulator's `--drift` orders cross the 0.25 threshold; PR-AUC and recall are computed on labelled orders and skipped when there are too few labels; drift above the threshold starts the `training-flow/retrain` deployment, and the cooldown blocks a second retrain.
+- `test_monitoring.py`: the serving baseline loads with the 19 inputs; logged predictions, empty or round-tripped through JSONB, become the same feature table with the schema's integer types; 500 normal orders show no drift and the simulator's `--drift` orders cross the 0.25 threshold; PR-AUC, recall and Evidently's ROC AUC are computed on labelled orders (ROC AUC matches scikit-learn) and skipped when there are too few labels; drift above the threshold starts the `training-flow/retrain` deployment, and no second retrain starts inside the cooldown or without new traffic.
 - `test_smoke.py`: the shared `olist_mlops` package imports, and CI runs on Python 3.12, the version all the pins were checked on.
 
 Integration test (`tests/integration`, run by the `integration` job against the API container, see section 10):
