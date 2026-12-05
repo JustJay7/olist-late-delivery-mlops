@@ -81,7 +81,7 @@ On the first start the pipeline trains and registers a model before the API can 
 | Grafana | http://localhost:3000 |
 | Prometheus | http://localhost:9090 |
 
-Send traffic, then switch on drift:
+The simulator starts with the stack. As soon as the API has a model it sends 500 normal orders (about a minute) and exits, so the dashboard has live traffic without any extra step. To send more normal traffic, then switch on drift:
 
 ```bash
 docker compose run --rm simulator
@@ -96,7 +96,7 @@ If you ran an earlier version of the stack, start with `docker compose down -v`.
 
 | Tool | What it does here |
 | --- | --- |
-| docker compose | Starts and stops all 9 services with one command |
+| docker compose | `docker compose up` starts all 9 services and `docker compose down` stops them; the simulator sends its first 500 orders and exits |
 | Prefect | Runs training and monitoring as flows, on a schedule or on demand |
 | MLflow | Tracks every training run and holds the registered `champion` model |
 | FastAPI | Serves the champion model at `/predict`, in its own container |
@@ -550,7 +550,7 @@ Measured over 50 runs of 500 orders, against the 5,000-order serving baseline:
 
 The drifted share is always above the 0.25 `DRIFT_THRESHOLD`, so monitoring raises the alert and starts a retrain. Because the late rate really doubles, PR-AUC and recall move as well as the input distributions, and a retrain learns from orders whose outcomes are real. Normal traffic stays under the threshold in all but about 1 run in 150, which is chance with 19 tests at p < 0.05.
 
-To reproduce it, with the stack running (section 3), send 500 normal orders (about 50 seconds), then 500 drifted ones:
+To reproduce it, start the stack (section 3) and let the simulator send its 500 normal orders, or send them again with the first command below. Then send 500 drifted ones with the second:
 
 ```bash
 docker compose run --rm simulator
@@ -579,7 +579,7 @@ Two alerts, each firing after its condition has held for 2 minutes:
 - **Drift share above threshold:** the latest monitoring run found more than 25% of the inputs drifted. This is the same threshold that starts a retrain (`DRIFT_THRESHOLD` in `.env`). Grafana doesn't read environment variables in alert files, so the alert writes 0.25 directly, with a comment to keep the two equal.
 - **API error rate above 5%:** more than 5% of `/predict` requests failed with a 5xx. A 503 counts: it means no model is loaded, so users get no prediction. Bad input (4xx) doesn't count; that's the user's mistake, not an outage.
 
-The alerts show as Firing under Alerting > Alert rules. No contact point is set up, so they aren't sent anywhere; on a real team they would go to Slack or email.
+The alerts show as Firing under Alerting > Alert rules. On the very first start the error-rate alert can fire for a few minutes: the simulator is already sending orders while the pipeline trains the first model, and the API answers them with 503. It clears once the first champion is served. No contact point is set up, so they aren't sent anywhere; on a real team they would go to Slack or email.
 
 ### The drift demo, end to end
 

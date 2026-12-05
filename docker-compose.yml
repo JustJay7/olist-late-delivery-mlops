@@ -157,14 +157,17 @@ services:
         condition: service_started
 
   # Replays unseen 2018 orders to the API as live traffic and writes their true labels to
-  # Postgres. Not started by `up`; the profile keeps it out until you run it:
+  # Postgres. `up` starts it with the stack: it sends 500 normal orders once the API has a
+  # model, then exits. The first start trains for 6 to 8 minutes, so it waits up to 20.
+  # Run it again for more traffic, or to switch on drift:
   #   docker compose run --rm simulator           500 normal orders
   #   docker compose run --rm simulator --drift   500 drifted orders (see simulator/simulate.py)
   simulator:
     build:
       context: .
       dockerfile: simulator/Dockerfile
-    profiles: ["simulator"]
+    command: ["--wait", "1200"]
+    restart: "no"
     environment:
       API_URL: ${API_URL}
       POSTGRES_HOST: postgres
