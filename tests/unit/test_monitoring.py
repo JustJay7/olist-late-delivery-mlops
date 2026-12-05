@@ -1,4 +1,5 @@
 import pandas as pd
+import pytest
 
 from flows.monitoring_flow import (
     load_serving_baseline,
@@ -78,7 +79,8 @@ def test_calculate_performance():
         }
     )
 
-    assert calculate_performance.fn(predictions) == (500, 1.0, 1.0)
+    # PR-AUC, recall in the riskiest 10% and Evidently's ROC AUC are all perfect here
+    assert calculate_performance.fn(predictions) == (500, 1.0, 1.0, 1.0)
 
 
 def test_insufficient_labels():
@@ -115,21 +117,42 @@ def test_retraining_trigger():
         conn.close.assert_called_once()
 
 
-def test_retraining_cooldown():
+def test_retraining_cooldown_and_new_traffic():
+    from datetime import datetime, timedelta
     from unittest.mock import patch, MagicMock
     from flows.monitoring_flow import retraining_allowed
 
+    last = datetime(2026, 12, 4, 18, 0)
     with patch("flows.monitoring_flow.get_db_connection") as connect:
         conn = MagicMock()
         connect.return_value = conn
-
         cursor = conn.cursor.return_value.__enter__.return_value
 
-        cursor.fetchone.return_value = (False,)
-        assert retraining_allowed.fn() is True
+        # (in cooldown, last retrain, newest prediction)
+        cursor.fetchone.return_value = (True, last, last + timedelta(minutes=5))
+        assert retraining_allowed.fn() is False  # inside the cooldown
 
-        cursor.fetchone.return_value = (True,)
-        assert retraining_allowed.fn() is False
+        cursor.fetchone.return_value = (False, None, last)
+        assert retraining_allowed.fn() is True  # never retrained yet
+
+        cursor.fetchone.return_value = (False, last, last + timedelta(minutes=1))
+        assert retraining_allowed.fn() is True  # new traffic since the last retrain
+
+        cursor.fetchone.return_value = (False, last, last - timedelta(minutes=1))
+        assert retraining_allowed.fn() is False  # same window the last retrain reacted to
+
+
+def test_evidently_roc_auc_matches_scikit_learn():
+    import numpy as np
+    from sklearn.metrics import roc_auc_score
+    from flows.monitoring_flow import evidently_roc_auc
+
+    rng = np.random.default_rng(42)
+    is_late = rng.integers(0, 2, 300)
+    late_probability = np.clip(0.3 * is_late + 0.7 * rng.random(300), 0, 1)
+    labelled = pd.DataFrame({"is_late": is_late, "late_probability": late_probability})
+
+    assert evidently_roc_auc(labelled) == pytest.approx(roc_auc_score(is_late, late_probability))
 
 
 def test_json_roundtrip_features():

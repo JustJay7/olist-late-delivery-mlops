@@ -53,7 +53,10 @@ CREATE TABLE IF NOT EXISTS performance_metrics (
     pr_auc DOUBLE PRECISION
         CHECK (pr_auc BETWEEN 0 AND 1),
     recall_top10 DOUBLE PRECISION
-        CHECK (recall_top10 BETWEEN 0 AND 1)
+        CHECK (recall_top10 BETWEEN 0 AND 1),
+    -- Computed by Evidently (RocAuc) from the same labelled predictions
+    roc_auc DOUBLE PRECISION
+        CHECK (roc_auc BETWEEN 0 AND 1)
 );
 
 CREATE INDEX IF NOT EXISTS idx_performance_metrics_run_at
