@@ -20,6 +20,10 @@ opentelemetry-semantic-conventions==0.66b3
 scikit-learn==1.9.1
 pyarrow==26.0.1
 mlflow==3.18.0
+# skops and matplotlib come in through mlflow; pinned so a new release can't change the
+# image the way opentelemetry 1.46.0 did. The training flow imports both.
+skops==0.16.0
+matplotlib==3.11.2
 prefect==3.9.4
 evidently==0.7.23
 uvicorn==0.54.0

@@ -25,14 +25,26 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The app images copy src/ and data/ from the repo root, so their context is ".".
           - image: api
+            context: .
             dockerfile: services/api/Dockerfile
           - image: frontend
+            context: .
             dockerfile: services/frontend/Dockerfile
           - image: pipeline
+            context: .
             dockerfile: services/pipeline/Dockerfile
           - image: simulator
+            context: .
             dockerfile: simulator/Dockerfile
+          # MLflow and Prefect only pip install pinned versions, so their folder is the context.
+          - image: mlflow
+            context: services/mlflow
+            dockerfile: services/mlflow/Dockerfile
+          - image: prefect
+            context: services/prefect
+            dockerfile: services/prefect/Dockerfile
     steps:
       - uses: actions/checkout@v5
 
@@ -64,12 +76,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Every Dockerfile copies from the repo root (pyproject.toml, src/), so the context is "."
+      # The build context matches docker-compose.yml for each image (see the matrix).
       # The source label links each image to this repo, so it shows under the repo's Packages.
       - uses: docker/build-push-action@v7
         if: steps.check.outputs.build == 'true'
         with:
-          context: .
+          context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
           push: true
           tags: |
