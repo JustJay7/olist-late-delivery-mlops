@@ -613,7 +613,7 @@ A newer push to the same branch cancels the older run, so the result on a PR alw
 
 `.github/CODEOWNERS` asks the owner of each folder to review any PR that touches it, and every PR fills in the template in `.github/pull_request_template.md` (what changed, how it was tested, which issue it closes).
 
-**CD** (`.github/workflows/cd.yml`) runs on every merge into `main`. It builds the four service images and pushes them to GitHub Container Registry, tagged with the commit SHA and with `latest`:
+**CD** (`.github/workflows/cd.yml`) runs on every merge into `main`. It builds the six images we write Dockerfiles for and pushes them to GitHub Container Registry, tagged with the commit SHA and with `latest`:
 
 | Image | Built from |
 | --- | --- |
@@ -621,8 +621,10 @@ A newer push to the same branch cancels the older run, so the result on a PR alw
 | `ghcr.io/justjay7/olist-late-delivery-mlops/frontend` | `services/frontend/Dockerfile` |
 | `ghcr.io/justjay7/olist-late-delivery-mlops/pipeline` | `services/pipeline/Dockerfile` |
 | `ghcr.io/justjay7/olist-late-delivery-mlops/simulator` | `simulator/Dockerfile` |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/mlflow` | `services/mlflow/Dockerfile` |
+| `ghcr.io/justjay7/olist-late-delivery-mlops/prefect` | `services/prefect/Dockerfile` |
 
-The images are public and listed under the repo's Packages, for example `docker pull ghcr.io/justjay7/olist-late-delivery-mlops/api:latest`. CD logs in with the workflow's own `GITHUB_TOKEN`, so no registry password is stored anywhere. Postgres, Prometheus and Grafana run from their official images, and MLflow and Prefect from two small Dockerfiles that compose builds locally.
+The images are public and listed under the repo's Packages, for example `docker pull ghcr.io/justjay7/olist-late-delivery-mlops/api:latest`. CD logs in with the workflow's own `GITHUB_TOKEN`, so no registry password is stored anywhere. Postgres, Prometheus and Grafana run from their official images.
 
 ## 11. Tests
 
