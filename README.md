@@ -30,12 +30,18 @@ Olist is a Brazilian marketplace that connects small sellers to customers, and a
 
 ```mermaid
 flowchart LR
-  raw[(Olist raw CSVs)] -->|ingest + validate| train[Training flow - Prefect]
-  prefect[Prefect server] -.->|runs| train
-  prefect -.->|runs every 2 min| mon[Monitoring flow - Evidently]
+  subgraph pipe[pipeline container]
+    train[Training flow - Prefect]
+    mon[Monitoring flow - Evidently]
+  end
+  raw[(Olist raw CSVs)] -->|ingest + validate| train
+  ref[(Serving baseline - 5,000 orders)] --> mon
+  prefect[Prefect server] -.->|runs on demand| train
+  prefect -.->|runs every 2 min| mon
+  prefect -->|flow run state| pg
   train -->|params, metrics, model| mlflow[MLflow tracking + registry]
   mlflow -->|run records| pg[(PostgreSQL)]
-  mlflow -->|champion model| api[Model API - FastAPI]
+  mlflow -->|champion, checked every 60 s| api[Model API - FastAPI]
   user((User)) --> fe[Frontend - Flask]
   fe -->|POST /predict| api
   sim[Traffic simulator - drift switch] -->|POST /predict| api
@@ -43,14 +49,15 @@ flowchart LR
   api -->|log prediction| pg
   prom[Prometheus] -->|scrape /metrics| api
   mon -->|read predictions + labels| pg
-  mon -->|drift + performance metrics| pg
-  mon -->|drift above threshold| train
+  mon -->|drift, ROC AUC, PR-AUC, recall| pg
+  mon -->|drift above threshold starts retrain| train
   pg -->|labelled live orders| train
   prom --> graf[Grafana dashboards + alerts]
   pg --> graf
+  gha[GitHub Actions CI/CD] -->|6 images on every merge to main| ghcr[(GitHub Container Registry)]
 ```
 
-A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction, the monitoring flow measures drift and performance from those logs, and when drift crosses the threshold it starts the training flow again, which retrains on the live orders whose outcome is now known.
+A user's order goes from the frontend to the model API. The simulator posts unseen orders to the same endpoint and writes their true labels to Postgres. The API logs every prediction. Every 2 minutes the monitoring flow compares the latest 500 with the serving baseline using Evidently, and scores the ones that have a label. When drift crosses the threshold it starts the training flow again, which retrains on the live orders whose outcome is now known, and the API loads the new champion within a minute. Both flows run in the pipeline container. Outside the stack, GitHub Actions tests every push and publishes the images on every merge to `main` (section 10).
 
 ## 3. Run it locally
 
@@ -467,8 +474,8 @@ Tests: `test_frontend_order.py` and `test_frontend_app.py` (section 11).
 
 We distinguish between training-serving skew and ongoing data drift:
 
-Training-serving skew compares the historical training dataset with the serving baseline. It is a one-off diagnostic and does not trigger retraining.
-Live data drift compares the latest 500 predictions with the fixed serving baseline of 5,000 orders to identify changes in the production input distribution.
+- **Training-serving skew** compares the historical training dataset with the serving baseline. It is a one-off diagnostic and does not trigger retraining.
+- **Live data drift** compares the latest 500 predictions with the fixed serving baseline of 5,000 orders to identify changes in the production input distribution.
 
 The monitoring flow uses Evidently 0.7.23 to evaluate all 19 model inputs defined in the shared schema. Numerical features are evaluated using the Kolmogorov–Smirnov test, while categorical features are evaluated using the Chi-squared test, both at a significance level of 0.05.
 
@@ -482,7 +489,7 @@ The drift share is calculated as the number of features with detected drift divi
 | Simulator `--drift` (seed 42) | 5,000 | 500 | 9/19 | 47.37% |
 | Training-serving skew | 64,038 | 5,000 | 15/19 | 78.95% |
 
-The normal and simulator drift results were obtained through controlled local tests using a fixed random seed. End-to-end simulator results are subject to integration testing.
+The normal and simulator rows come from fixed-seed runs, the same ones the unit tests check. The run against the full stack is shown in "The drift demo, end to end" below.
 
 The relatively high training-serving skew reflects differences between historical periods and the sensitivity of statistical tests to large sample sizes. Statistical significance does not necessarily imply material performance deterioration.
 
@@ -507,7 +514,7 @@ The pipeline is configured to execute `monitoring_flow` every two minutes throug
 
 A retrain is requested only when the 15-minute cooldown has passed and new predictions have arrived since the last retrain. Without new traffic the monitoring window is the same one the last retrain already reacted to, so a drift that persists would otherwise start a new retrain, and register a new model version, every 15 minutes. The training pipeline also limits concurrent retraining runs and applies its model promotion criteria before replacing the champion model.
 
-The retraining interface and cooldown logic have been tested locally using mocked deployment calls.
+The unit tests check the trigger, the cooldown and the new-traffic rule with a mocked deployment call, and the drift demo below shows a real retrain started by the monitoring flow.
 
 ### Validation
 
@@ -658,18 +665,18 @@ Integration test (`tests/integration`, run by the `integration` job against the 
 
 ## 12. How we worked
 
-One feature branch per change, named `feature/your-task` (or `fix/`, `test/`, `docs/`). Every change goes through a pull request that a teammate reviews with real comments, CI must pass before merging, and merges use merge commits, never squash. Secrets live only in `.env` locally and in GitHub Actions secrets.
+One feature branch per change, named `feature/your-task` (or `fix/`, `test/`, `docs/`). Every change goes through a pull request that a teammate reviews with real comments, CI must pass before merging, and merges use merge commits, never squash. Secrets live only in each person's `.env`, which git ignores. CD logs in to the registry with the workflow's own `GITHUB_TOKEN`.
 
 ### Work breakdown
 
-Each person owned one part of the system and reviewed other people's pull requests. The PR numbers link the work to its history.
+Each person owned one part of the system, opened the pull requests for it and reviewed other people's. Each part also has an issue on the project board, assigned to its owner. The PR numbers link the work to its history.
 
-| Member | GitHub | What they built | Main PRs |
-| --- | --- | --- | --- |
-| Jay Malhotra | @JustJay7 | Repository setup, CI workflow and branch protection, the Docker Compose stack (Postgres, MLflow, Prefect), CD publishing the images to GHCR, the integration test, the CI/CD section | #25, #37, #42, #48, #50 |
-| Mia Scalabrin | @MiaMakarov | Data layer: the 19-input schema and preprocessing, the ported 674 data and evaluation modules, `build_orders()` ingestion, the serving baseline split, `validate()` and `single_item_order()`, the data section | #17 to #21, #28, #29, #36 |
-| Tasnim Hassan | @tasnimrh | Training: the Prefect training flow with 4 candidates in MLflow and the champion in the registry, the pipeline container that trains the first model and serves the retrain and monitor deployments, retraining on labelled live orders with a promotion check, the Hyperopt sweep, fairness by region and permutation importance, the training section | #22, #23, #38, #39 |
-| Fidan Shiraliyeva | @shiraliyeva (commits as @fshrlyva) | Model API: FastAPI with input validation, loading and refreshing the champion, Prometheus metrics and prediction logging to Postgres, the API section | #24, #26, #41 |
-| Jingyu Wu | @Jing-yu-Wu | Monitoring: the Postgres schema for predictions, labels and metrics, and the monitoring flow that computes Evidently drift and performance, stores them and triggers the retrain | #27, #34 |
-| Hasan Malik | @Hasan8036 | Traffic simulator with the drift switch and true labels, the problem section | #33, #40, #49 |
-| Peace Isaac | @LoluPH | Frontend: the Flask form and result pages and their container; Grafana datasources, dashboard and alert rules as code; the frontend and Grafana sections | #30, #31, #35, #43 to #47 |
+| Member | GitHub | What they built | PRs opened | PRs reviewed |
+| --- | --- | --- | --- | --- |
+| Jay Malhotra (project lead) | @JustJay7 | Repository setup, pinned requirements, the CI workflow and the `protect-main` ruleset (first commit); the Docker Compose stack with Postgres, MLflow and Prefect; CD publishing all six images to GHCR; the API integration test in CI; the OpenTelemetry pin; the issues and project board; the CI/CD section and the final README pass; the final check of the repo against the rubric | #25, #37, #42, #48, #50, #52, #54 | #24, #27, #34 to #36, #38, #40, #41, #49, #51, #53, #55 |
+| Mia Scalabrin | @MiaMakarov | Data layer: the 19-input schema and preprocessing, the ported 674 data and evaluation modules, `build_orders()` ingestion, the serving baseline split, `validate()` and `single_item_order()`, the data section | #17 to #21, #28, #29, #36 | #25, #37, #42, #48, #50, #52, #54 |
+| Tasnim Hassan | @tasnimrh | Training: the Prefect training flow with 4 candidates in MLflow and the champion in the registry, the pipeline container that trains the first model and serves the retrain and monitor deployments, retraining on labelled live orders with a promotion check, the Hyperopt sweep, fairness by region and permutation importance, the training section and this work breakdown | #22, #23, #38, #39, #51 | #17 to #21, #28, #29, #33, #34, #38, #40 |
+| Fidan Shiraliyeva | @shiraliyeva (commits as @fshrlyva) | Model API: FastAPI with input validation, loading and refreshing the champion, Prometheus metrics and prediction logging to Postgres, the standalone test model, the API section | #24, #26, #41 | #22, #23, #38, #39 |
+| Jingyu Wu | @Jing-yu-Wu | Monitoring: the Postgres schema for predictions, labels and metrics, and the monitoring flow that computes Evidently drift and ROC AUC plus PR-AUC and recall, stores them and triggers the retrain with a cooldown and a new-traffic rule; the training-serving skew report; the monitoring section | #27, #34, #55 | #33 |
+| Hasan Malik | @Hasan8036 | Traffic simulator with the drift switch and true labels, drift made by resampling real orders so the labels stay valid, the problem section and the drift scenario section | #33, #40, #49 | #30, #33, #35, #43 to #47 |
+| Peace Isaac | @LoluPH | Frontend: the Flask form and result pages and their container; Grafana datasources, dashboard and alert rules as code; the end-to-end drift demo with its screenshots; the frontend, Grafana and drift demo sections | #30, #31, #35, #43 to #47, #53 | #26, #41 |
